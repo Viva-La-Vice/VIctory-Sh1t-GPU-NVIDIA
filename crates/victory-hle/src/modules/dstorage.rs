@@ -1652,7 +1652,15 @@ fn into_destination(
     // mapped so the layer remaps textures picked by index (the missing cell
     // walls / ceiling / floor). VICTORY_DSTORAGE_SHOWN=0 disables it.
     if dstorage_shown() {
-        for (at, bytes) in super::xmem::shown_at(&pages, offset, len) {
+        let shown = super::xmem::shown_at(&pages, offset, len);
+        if !shown.is_empty() {
+            tracing::info!(
+                "dstorage page-dest notify: {} title address runs for {} bytes",
+                shown.len(),
+                len
+            );
+        }
+        for (at, bytes) in shown {
             victory_gpu::kernel_will_write(at, bytes);
         }
     }
