@@ -1587,6 +1587,14 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result
 }
 
+/// Whether page-destination writes are reported where their pages are mapped
+/// (the fix for missing cell walls / ceiling / floor). On by default;
+/// `VICTORY_DSTORAGE_SHOWN=0` turns it off.
+fn dstorage_shown() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_SHOWN").is_none_or(|v| v != "0"))
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -1638,6 +1646,15 @@ fn into_destination(
             "dstorage: a destination's page list changed during the write; written to its new pages too"
         );
         pages = now;
+    }
+    // Page-destination writes land in physical pages, which the title's guard
+    // cannot watch (they are not one address). Report them where the pages are
+    // mapped so the layer remaps textures picked by index (the missing cell
+    // walls / ceiling / floor). VICTORY_DSTORAGE_SHOWN=0 disables it.
+    if dstorage_shown() {
+        for (at, bytes) in super::xmem::shown_at(&pages, offset, len) {
+            victory_gpu::kernel_will_write(at, bytes);
+        }
     }
     Ok(())
 }
