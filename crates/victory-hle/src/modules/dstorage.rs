@@ -1605,6 +1605,11 @@ fn into_destination(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    tracing::info!(
+        "dstorage into_destination: page_dest={}, shown_switch={}",
+        request.options & PAGE_DESTINATION != 0,
+        dstorage_shown()
+    );
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
