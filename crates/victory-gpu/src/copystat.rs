@@ -808,6 +808,31 @@ fn log_memory() {
         state[1],
         state[2],
     );
+    let decisions = crate::resource::room_decisions();
+    tracing::info!(
+        "texture room decisions (bounded counts): explicit limit {}/{} admit/refuse, floor {} admit, budget {}/{} admit/refuse, no-budget {}/{} admit/refuse",
+        decisions[0],
+        decisions[1],
+        decisions[2],
+        decisions[3],
+        decisions[4],
+        decisions[5],
+        decisions[6]
+    );
+    let targets = crate::resource::target_room_marks();
+    tracing::info!(
+        "target reserve lifecycle: before world {} calls/{} entries, first-world pressure {} calls/{} entries, steady {} calls/{} entries, released headroom {} calls/{} entries; high water {} MB of targets, {} MB kept",
+        targets[0],
+        targets[4],
+        targets[1],
+        targets[5],
+        targets[2],
+        targets[6],
+        targets[3],
+        targets[7],
+        targets[8],
+        targets[9]
+    );
     {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");

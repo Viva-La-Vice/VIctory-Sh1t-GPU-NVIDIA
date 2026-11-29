@@ -1917,6 +1917,43 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// Why [`room`] last admitted or refused host texture copies. Bounded counts
+/// only: no per-texture log in a measured run. Index order is explicit-limit
+/// admit/refuse, floor admit, budget admit/refuse and no-budget admit/refuse.
+#[cfg(windows)]
+pub(crate) static ROOM_DECISIONS: [std::sync::atomic::AtomicU64; 7] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+#[cfg(windows)]
+const ROOM_LIMIT_ADMIT: usize = 0;
+#[cfg(windows)]
+const ROOM_LIMIT_REFUSE: usize = 1;
+#[cfg(windows)]
+const ROOM_FLOOR_ADMIT: usize = 2;
+#[cfg(windows)]
+const ROOM_BUDGET_ADMIT: usize = 3;
+#[cfg(windows)]
+const ROOM_BUDGET_REFUSE: usize = 4;
+#[cfg(windows)]
+const ROOM_NO_BUDGET_ADMIT: usize = 5;
+#[cfg(windows)]
+const ROOM_NO_BUDGET_REFUSE: usize = 6;
+
+/// [`room`]'s decision counts in the order documented on [`ROOM_DECISIONS`].
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn room_decisions() -> [u64; 7] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| ROOM_DECISIONS[i].load(Relaxed))
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -1928,20 +1965,36 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
+    const NEO_RESERVE: u64 = 64 << 20; // 64 MiB, opt-in neo texture admission
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    // Opt-in guard (VICTORY_NEO_TEXTURE_ADMISSION): off by default, so the
+    // existing admission behaviour is unchanged unless it is enabled.
+    static NEO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let neo = *NEO.get_or_init(|| crate::switch::on("VICTORY_NEO_TEXTURE_ADMISSION"));
     let limit = *LIMIT.get_or_init(|| {
         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
         mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
     });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
+    let note = |index: usize, answer: bool| {
+        ROOM_DECISIONS[index].fetch_add(1, Relaxed);
+        answer
+    };
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     if let Some(limit) = limit {
-        return filled < limit;
+        return note(
+            if filled < limit {
+                ROOM_LIMIT_ADMIT
+            } else {
+                ROOM_LIMIT_REFUSE
+            },
+            filled < limit,
+        );
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
-        return true;
+        return note(ROOM_FLOOR_ADMIT, true);
     }
     match memory {
         // What is kept for card copies of title buffers not made yet
@@ -1949,10 +2002,35 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget)
+            // With the neo guard on, refuse an upload that would leave the
+            // card over its DXGI budget by less than a 64 MiB reserve.
+            let answer = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept()
+                + if neo { NEO_RESERVE } else { 0 }
+                < room_line(budget);
+            note(
+                if answer {
+                    ROOM_BUDGET_ADMIT
+                } else {
+                    ROOM_BUDGET_REFUSE
+                },
+                answer,
+            )
         }
-        None => filled < WITHOUT_BUDGET,
+        None => {
+            // Unknown budget: keep the 4 GiB ceiling, plus the 64 MiB reserve
+            // when the neo guard is on.
+            let answer = filled + if neo { NEO_RESERVE } else { 0 } < WITHOUT_BUDGET;
+            note(
+                if answer {
+                    ROOM_NO_BUDGET_ADMIT
+                } else {
+                    ROOM_NO_BUDGET_REFUSE
+                },
+                answer,
+            )
+        }
     }
 }
 
@@ -1983,6 +2061,100 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// (2026-11-26 diag run 16:28, 10:59:54: 8,722 MB in use + 836 MB kept
 /// for targets against a line of 9,527 MB). The reserve comes back when
 /// the targets grow by 64 MiB again (a new scene's), for as long again.
+/// Bounded markers for the reserve's lifecycle, printed with the memory line
+/// instead of logged per call. Index order: calls in before-world,
+/// first-world-pressure, steady and released-headroom phases; entries into
+/// those four phases; then high-water targets and kept bytes, both in MiB.
+#[cfg(windows)]
+pub(crate) static TARGET_ROOM_MARKS: [std::sync::atomic::AtomicU64; 10] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+#[cfg(windows)]
+static TARGET_ROOM_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// [`TARGET_ROOM_MARKS`] in the documented index order.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn target_room_marks() -> [u64; 10] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| TARGET_ROOM_MARKS[i].load(Relaxed))
+}
+
+/// A periodic memory summary, never one line per texture. `VICTORY_MEMORY_AUDIT=1`
+/// makes `scripts\compare-4gb.ps1 -MemoryAudit` record it in release receipts.
+#[cfg(windows)]
+pub(crate) fn report_memory_audit(frame: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_MEMORY_AUDIT")) || frame % 300 != 0 {
+        return;
+    }
+    let d = room_decisions();
+    let t = target_room_marks();
+    tracing::info!(
+        "memory audit frame={frame} explicit_limit={}/{}_admit_refuse floor={}_admit budget={}/{}_admit_refuse no_budget={}/{}_admit_refuse before_world={}/{}_calls_entries first_pressure={}/{} steady={}/{} released={}/{} high_water={}MB_targets,{}MB_kept",
+        d[0],
+        d[1],
+        d[2],
+        d[3],
+        d[4],
+        d[5],
+        d[6],
+        t[0],
+        t[4],
+        t[1],
+        t[5],
+        t[2],
+        t[6],
+        t[3],
+        t[7],
+        t[8],
+        t[9]
+    );
+}
+
+/// Which lifecycle phase the reserve is in: nothing much made before the
+/// world, targets growing toward the reserve, targets settled but still
+/// growing or not yet settled, and headroom actually released.
+#[cfg(any(windows, test))]
+fn target_room_phase(targets: u64, most: u64, still_ms: u64, settle: u64, kept: u64) -> usize {
+    const FIRST: u64 = 64 << 20;
+    if kept == 0 && targets > 0 {
+        3
+    } else if targets >= most / 2 && settle > 0 && still_ms >= settle {
+        3
+    } else if targets >= most / 2 {
+        2
+    } else if targets >= FIRST {
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(windows)]
+fn note_target_room(targets: u64, most: u64, kept: u64, still_ms: u64, settle: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let phase = target_room_phase(targets, most, still_ms, settle, kept).min(3);
+    TARGET_ROOM_MARKS[phase].fetch_add(1, Relaxed);
+    let last = TARGET_ROOM_PHASE.load(Relaxed) as usize;
+    if last != phase {
+        TARGET_ROOM_MARKS[4 + phase].fetch_add(1, Relaxed);
+        TARGET_ROOM_PHASE.store(phase as u8, Relaxed);
+    }
+    TARGET_ROOM_MARKS[8].fetch_max(targets >> 20, Relaxed);
+    TARGET_ROOM_MARKS[9].fetch_max(kept >> 20, Relaxed);
+}
+
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -2010,7 +2182,9 @@ pub(crate) fn targets_room_kept() -> u64 {
     }) {
         static PEAK: AtomicU64 = AtomicU64::new(0);
         let peak = PEAK.fetch_max(targets, Relaxed).max(targets);
-        return targets_kept_from_peak(most, targets, peak);
+        let kept = targets_kept_from_peak(most, targets, peak);
+        note_target_room(targets, most, kept, 0, 0);
+        return kept;
     }
     // The targets' bytes at their last change of 64 MiB or more, and when
     // they last grew by that much.
@@ -2020,7 +2194,9 @@ pub(crate) fn targets_room_kept() -> u64 {
     let (last, since) = targets_seen(last, since, targets, now);
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
-    targets_kept(most, targets, now.saturating_sub(since), settle)
+    let kept = targets_kept(most, targets, now.saturating_sub(since), settle);
+    note_target_room(targets, most, kept, now.saturating_sub(since), settle);
+    kept
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -5298,6 +5474,15 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(line_for(0), 0);
     }
 
+    /// The neo texture admission guard is opt-in: off by default, so room()
+    /// keeps its original behaviour. (Do not flip the env var in a process
+    /// where room() has already been called: the switch is cached in a
+    /// OnceLock.)
+    #[test]
+    fn neo_texture_admission_defaults_off() {
+        assert!(!crate::switch::on("VICTORY_NEO_TEXTURE_ADMISSION"));
+    }
+
     /// The room kept for render targets goes once the world's targets are
     /// made and have stopped growing, and comes back when they grow again.
     #[test]
@@ -5331,6 +5516,20 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_kept_from_peak(3072 * MIB, 0, 0), 256 * MIB);
         assert_eq!(targets_kept_from_peak(3072 * MIB, 3100 * MIB, 3100 * MIB), 0);
         assert_eq!(targets_kept_from_peak(0, 0, 0), 0);
+    }
+
+    /// The lifecycle markers must separate an empty world from its first
+    /// pressure, a settled-but-unreleased reserve and released headroom.
+    #[test]
+    fn target_room_marks_classify_the_lifecycle() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        assert_eq!(target_room_phase(0, most, 0, 20_000, most), 0);
+        assert_eq!(target_room_phase(100 * MIB, most, 0, 20_000, most - 100 * MIB), 1);
+        assert_eq!(target_room_phase(1600 * MIB, most, 5_000, 20_000, 1472 * MIB), 2);
+        assert_eq!(target_room_phase(2432 * MIB, most, 20_000, 20_000, 0), 3);
+        // A peak-mode release is also headroom, even before the settle time.
+        assert_eq!(target_room_phase(3100 * MIB, most, 0, 0, 0), 3);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

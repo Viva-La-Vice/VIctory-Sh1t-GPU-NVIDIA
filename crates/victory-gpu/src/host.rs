@@ -1271,6 +1271,9 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// A globally fresh number each time this list is reset. Query state also
+    /// carries it so a stale marker cannot cross a list reuse.
+    recording: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
@@ -3667,7 +3670,7 @@ fn relay_worker() {
                 line.in_hand = items
                     .iter()
                     .filter_map(|l| match l {
-                        Late::Write(at, what, bytes) => Some((*at, *what, *bytes)),
+                        Late::Write(at, what, bytes) => Some((*at, what.clone(), *bytes)),
                         _ => None,
                     })
                     .collect();
@@ -4336,6 +4339,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                recording: std::sync::atomic::AtomicU64::new(next_epoch()),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
@@ -6149,8 +6153,8 @@ impl Host {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
             read_backs(list);
-            for &(at, what, bytes) in &list.deferred().writes {
-                what.write(at as *mut u8, bytes);
+            for (at, what, bytes) in &list.deferred().writes {
+                what.clone().write(*at as *mut u8, *bytes);
             }
         }
         self.log_messages();
@@ -6651,6 +6655,7 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
+        self.recording.store(next_epoch(), Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(feature = "diagnostics")]
@@ -6706,6 +6711,12 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// A number that changes only when this host list is reset, for query
+    /// ownership across list reuse.
+    pub(crate) fn recording(&self) -> u64 {
+        self.recording.load(Ordering::Relaxed)
     }
 
     /// A title call that may record into the list (all but indirect

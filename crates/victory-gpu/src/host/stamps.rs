@@ -184,4 +184,61 @@ mod tests {
         let near = 2_000;
         assert!(from <= to && from + near >= sent && to <= done + near, "{sent} {from} {to} {done}");
     }
+
+    /// The smallest native occlusion fixture: a valid pair with no draws must
+    /// resolve to a measured zero, not the synthetic visible value.
+    #[test]
+    fn native_occlusion_measures_no_draws_as_zero() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_QUERY_TYPE_OCCLUSION, ID3D12CommandAllocator,
+            ID3D12CommandList, ID3D12GraphicsCommandList,
+        };
+        use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+
+        let Some(host) = host() else { return };
+        let Some(native) = crate::query::test_native(1) else { return };
+        let Some(back) = crate::query::readback(1) else { return };
+        let allocator: ID3D12CommandAllocator = match unsafe {
+            host.device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        } {
+            Ok(allocator) => allocator,
+            Err(_) => return,
+        };
+        let list: ID3D12GraphicsCommandList = match unsafe {
+            host.device.CreateCommandList(
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &allocator,
+                None,
+            )
+        } {
+            Ok(list) => list,
+            Err(_) => return,
+        };
+        // SAFETY: a fresh direct list, one valid query index and a mapped
+        // readback large enough for the result.
+        unsafe {
+            list.BeginQuery(&native, D3D12_QUERY_TYPE_OCCLUSION, 0);
+            list.EndQuery(&native, D3D12_QUERY_TYPE_OCCLUSION, 0);
+            list.ResolveQueryData(&native, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, &back.buffer, 0);
+            let _ = list.Close();
+        }
+        let Ok(command) = list.cast::<ID3D12CommandList>() else { return };
+        let value = {
+            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            *submitted += 1;
+            *submitted
+        };
+        // SAFETY: closed lists and the host's own fence, event and lock.
+        unsafe {
+            host.queue.ExecuteCommandLists(&[Some(command)]);
+            host.queue.Signal(&host.fence, value).unwrap();
+            host.fence.SetEventOnCompletion(value, host.event).unwrap();
+            WaitForSingleObject(host.event, INFINITE);
+        }
+        // SAFETY: the fence was reached and the mapping holds one u64.
+        assert_eq!(unsafe { back.data().cast::<u64>().read_unaligned() }, 0);
+    }
 }

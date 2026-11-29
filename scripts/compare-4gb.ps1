@@ -11,11 +11,19 @@ param(
     [ValidateSet('off', 'record', 'read')][string]$TextureCacheMode = 'off',
     [string]$SettingsFile = "$env:USERPROFILE\AppData\Local\victory\victory-settings.txt",
     [ValidateSet('Both', 'Baseline', 'Candidate')][string]$Variant = 'Both',
-    [ValidateSet('OnDemand', 'HalfResolution', 'DropMips', 'RayTracingWork', 'TextureWait', 'TargetReserve', 'DynamicWait', 'SlotEvict', 'WindowsDefault', 'WindowGridOnly', 'WindowTailsOnly', 'SmallWindows', 'IdlePools', 'LegacyWindowLookup')][string[]]$Candidate = 'OnDemand',
+    [ValidateSet('OnDemand', 'HalfResolution', 'DropMips', 'RayTracingWork', 'TextureWait', 'TargetReserve', 'DynamicWait', 'SlotEvict', 'WindowsDefault', 'WindowGridOnly', 'WindowTailsOnly', 'SmallWindows', 'IdlePools', 'LegacyWindowLookup', 'NativeOcclusion')][string[]]$Candidate = 'OnDemand',
+    [ValidateSet('VisibleSeconds', 'HeavyDraws')][string]$SceneAnchor = 'VisibleSeconds',
+    [ValidateRange(1, 900)][int]$VisibleStartSeconds = 90,
+    [switch]$QueryAudit,
+    [switch]$MemoryAudit,
+    [switch]$D3D12Debug,
     [switch]$ScriptedInput
 )
 
 $ErrorActionPreference = 'Stop'
+if ($SceneAnchor -eq 'VisibleSeconds' -and $VisibleStartSeconds -ge $StartupSeconds) {
+    throw 'VisibleStartSeconds must be less than StartupSeconds.'
+}
 $repo = Split-Path -Parent $PSScriptRoot
 $binary = if ($Binary) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Binary) } else {
     Join-Path $repo 'target\release\victory.exe'
@@ -83,7 +91,12 @@ foreach ($name in $variants) {
     $dynamicWait = [int]($name -eq 'DynamicWait')
     $slotEvict = [int]($name -eq 'SlotEvict')
     $dropMips = 2 * [int]($name -eq 'DropMips')
+    $nativeOcclusion = [int]($name -eq 'NativeOcclusion')
     $settings = @(
+        '--set', ('VICTORY_QUERY_AUDIT=' + [int]$QueryAudit.IsPresent),
+        '--set', ('VICTORY_MEMORY_AUDIT=' + [int]$MemoryAudit.IsPresent),
+        '--set', ('VICTORY_NATIVE_OCCLUSION=' + $nativeOcclusion),
+        '--set', ('VICTORY_D3D12_DEBUG=' + [int]$D3D12Debug.IsPresent),
         '--set', "VICTORY_TEXTURE_DROP_MIPS=$dropMips",
         '--set', "VICTORY_LEVELS_ON_DEMAND=$levels",
         '--set', "VICTORY_SERIES_S_540P=$halfRes",
@@ -132,31 +145,50 @@ foreach ($name in $variants) {
     $process = Start-Process -FilePath $binary -ArgumentList $arguments -WorkingDirectory $repo `
         -RedirectStandardOutput $stdout -RedirectStandardError $stderr -WindowStyle Hidden -PassThru
     try {
-        $gameplayStarted = $false
+        $sceneStarted = $false
+        $sampleLines = [System.Collections.Generic.List[string]]::new()
         $startup = [Diagnostics.Stopwatch]::StartNew()
         $stream = [IO.File]::Open($stderr, 'Open', 'Read', 'ReadWrite')
         $reader = [IO.StreamReader]::new($stream)
         try {
             while (-not $process.HasExited -and $startup.Elapsed.TotalSeconds -lt $StartupSeconds) {
                 while ($null -ne ($entry = $reader.ReadLine())) {
-                    if (-not $heavyFrame.IsMatch($entry)) { continue }
-                    $frame = [regex]::Match($entry, $framePattern)
-                    if ($frame.Success -and [int]$frame.Groups[2].Value -ge 500) {
-                        $gameplayStarted = $true
-                        break
+                    if ($SceneAnchor -eq 'HeavyDraws' -and $heavyFrame.IsMatch($entry)) {
+                        $frame = [regex]::Match($entry, $framePattern)
+                        if ($frame.Success -and [int]$frame.Groups[2].Value -ge 500) {
+                            $sceneStarted = $true
+                            break
+                        }
                     }
                 }
-                if ($gameplayStarted) { break }
+                if ($sceneStarted) { break }
+                if ($SceneAnchor -eq 'VisibleSeconds' -and $startup.Elapsed.TotalSeconds -ge $VisibleStartSeconds) {
+                    $sceneStarted = $true
+                    break
+                }
                 [void]$process.WaitForExit(1000)
+            }
+            if ($sceneStarted) {
+                $anchor = if ($SceneAnchor -eq 'VisibleSeconds') {
+                    "launch + $VisibleStartSeconds seconds"
+                } else {
+                    'first 500-draw frame'
+                }
+                Write-Host "$name reached $anchor. Collecting timings for $Seconds seconds."
+                $collection = [Diagnostics.Stopwatch]::StartNew()
+                while (-not $process.HasExited -and $collection.Elapsed.TotalSeconds -lt $Seconds) {
+                    while ($null -ne ($entry = $reader.ReadLine())) {
+                        if ($heavyFrame.IsMatch($entry)) { $sampleLines.Add($entry) }
+                    }
+                    if ($process.HasExited) { break }
+                    [void]$process.WaitForExit(1000)
+                }
+                $finishedEarly = $process.HasExited
+            } else {
+                $finishedEarly = $process.HasExited
             }
         } finally {
             $reader.Dispose()
-        }
-        if ($gameplayStarted) {
-            Write-Host "$name reached 500 draws per frame. Collecting timings for $Seconds seconds."
-            $finishedEarly = $process.WaitForExit($Seconds * 1000)
-        } else {
-            $finishedEarly = $process.HasExited
         }
         if (-not $finishedEarly) {
             if (-not $process.HasExited) { [void]$process.CloseMainWindow() }
@@ -183,25 +215,32 @@ foreach ($name in $variants) {
         }
     }
     if ($finishedEarly) { throw "$name ended early with exit code $exitCode. See $stderr and $stdout." }
-    if (-not $gameplayStarted) { throw "$name did not reach the scene within $StartupSeconds seconds. See $stderr and $stdout." }
+    if (-not $sceneStarted) { throw "$name did not reach the scene anchor within $StartupSeconds seconds. See $stderr and $stdout." }
     if (-not (Test-Path -LiteralPath $receipt -PathType Leaf)) {
         throw "$name produced no copied runtime log. See $stdout and $stderr."
     }
     Write-Host "Saved $receipt"
-    $heavy = @(Select-String -LiteralPath $receipt -Pattern $framePattern |
-        ForEach-Object {
-            $row = $_.Matches[0]
-            if ([int]$row.Groups[2].Value -ge 500) {
-                [double]::Parse($row.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)
-            }
-        })
+    $heavy = @($sampleLines | ForEach-Object {
+        $row = [regex]::Match($_, $framePattern)
+        if ($row.Success) {
+            [double]::Parse($row.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)
+        }
+    })
+    if ($QueryAudit) {
+        $audit = @(Select-String -LiteralPath $receipt -Pattern 'query audit' | Select-Object -Last 3)
+        foreach ($entry in $audit) { Write-Host $entry.Line }
+    }
+    if ($MemoryAudit) {
+        $memory = @(Select-String -LiteralPath $receipt -Pattern 'memory audit frame=|texture room decisions|target reserve lifecycle|memory of textures' | Select-Object -Last 6)
+        foreach ($entry in $memory) { Write-Host $entry.Line }
+    }
     if ($heavy.Count -eq 0) {
-        Write-Warning "$name has no gameplay samples (500+ draws/frame). Do not use it for FPS comparison."
+        Write-Warning "$name has no frame samples in the anchored window. Do not use it for FPS comparison."
     } else {
         $last = @($heavy | Select-Object -Last 8 | Sort-Object)
         $low = [int][Math]::Floor(($last.Count - 1) / 2)
         $high = [int][Math]::Floor($last.Count / 2)
         $median = ($last[$low] + $last[$high]) / 2
-        Write-Host ('{0}: {1} heavy samples; final {2} median {3:F1} ms/frame' -f $name, $heavy.Count, $last.Count, $median)
+        Write-Host ('{0}: {1} anchored samples; final {2} median {3:F1} ms/frame' -f $name, $heavy.Count, $last.Count, $median)
     }
 }

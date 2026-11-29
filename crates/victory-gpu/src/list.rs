@@ -228,7 +228,10 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if list.earlier.is_empty() {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tables_done();
         }
     }
 }
@@ -254,6 +257,14 @@ fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
     }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
+}
+
+/// A native query can only be recorded on a list that has a host list behind
+/// it. This checks without counting a title call; `with_state` still does the
+/// counting once it runs.
+#[cfg(windows)]
+fn native_host(this: This) -> bool {
+    host_list_held(this).is_some()
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -344,11 +355,21 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (
+        i,
+        Detached {
+            host,
+            _uploads,
+            _state,
+        },
+    ) in lists.into_iter().enumerate()
+    {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i)
+            || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0
+        {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -399,14 +420,21 @@ fn cut(this: This, wait: ValueWait) {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!("no host list for the part after a wait: the wait moves to the part's start"));
+        ONCE.call_once(|| {
+            tracing::warn!(
+                "no host list for the part after a wait: the wait moves to the part's start"
+            )
+        });
         list.gate.push(wait);
         return;
     };
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-        tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
+        tracing::info!(
+            parts = list.earlier.len() + 2,
+            "a list is cut at a wait for a memory value"
+        );
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
@@ -679,13 +707,15 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: crate::host::host()
+            .filter(|_| !thin)
+            .and_then(|h| match h.new_list() {
+                Ok(list) => Some(list),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no host command list");
+                    None
+                }
+            }),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -722,7 +752,7 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
 extern "system" fn list_release(this: This) -> u32 {
     object::release_boxed::<List>(this)
 }
-extern "system" fn list_type(this: This) -> u32 {
+pub(crate) extern "system" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).kind }
 }
@@ -965,7 +995,11 @@ fn unlike(dst: This, src: This, mapped: bool) -> bool {
     if !mapped && (crate::resource::dropped(src) > 0 || crate::resource::dropped(dst) > 0) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            tracing::warn!(?dst, ?src, "copy with a texture whose host copy leaves out levels skipped")
+            tracing::warn!(
+                ?dst,
+                ?src,
+                "copy with a texture whose host copy leaves out levels skipped"
+            )
         });
         return true;
     }
@@ -973,7 +1007,11 @@ fn unlike(dst: This, src: This, mapped: bool) -> bool {
     if unlike {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            tracing::warn!(?dst, ?src, "copy between a stand-in target and title-format texels skipped")
+            tracing::warn!(
+                ?dst,
+                ?src,
+                "copy between a stand-in target and title-format texels skipped"
+            )
         });
     }
     unlike
@@ -1010,7 +1048,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // Only the two state changes and the copy are left out: what
             // is noted of the textures stays as it was. After
             // triippywhale 6e502b3b.
-            let same = windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
+            let same =
+                windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
             // A source the title fills itself is uploaded first (upstream
             // PR #671): a copy read whatever the host texture held.
             if crate::texture::title_written(from) {
@@ -1079,7 +1118,8 @@ fn copy_levels(
             SubresourceIndex: index,
         },
     };
-    let count = crate::resource::title_subresources(dst).min(crate::resource::title_subresources(src));
+    let count =
+        crate::resource::title_subresources(dst).min(crate::resource::title_subresources(src));
     for index in 0..count {
         let (Some(d), Some(s)) = (
             crate::resource::host_subresource(dst, index),
@@ -1089,7 +1129,10 @@ fn copy_levels(
         };
         // SAFETY: an open list and live textures; both subresources exist
         // and have the title level's size.
-        unsafe { list.list.CopyTextureRegion(&location(to, d), 0, 0, 0, &location(from, s), None) };
+        unsafe {
+            list.list
+                .CopyTextureRegion(&location(to, d), 0, 0, 0, &location(from, s), None)
+        };
     }
 }
 
@@ -1145,13 +1188,17 @@ extern "system" fn copy_texture_region(
             let made = read_back(list, dst, x, y, z, src, source_box);
             if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
                 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
+                if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16
+                {
                     return;
                 }
                 let source = crate::resource::host_resource(src.resource).map(|r| {
                     // SAFETY: a live resource.
                     let d = unsafe { r.GetDesc() };
-                    format!("{}x{} f{} mips {}", d.Width, d.Height, d.Format.0, d.MipLevels)
+                    format!(
+                        "{}x{} f{} mips {}",
+                        d.Width, d.Height, d.Format.0, d.MipLevels
+                    )
                 });
                 tracing::info!(
                     copies = n,
@@ -1258,14 +1305,23 @@ extern "system" fn copy_texture_region(
         // with other textures' bytes wherever nothing was baked, runs n01 and
         // textures-1.)
         static OVER: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let over = *OVER.get_or_init(|| match std::env::var("VICTORY_COPY_OVER_TITLE").as_deref() {
-            Ok("0") => 0,
-            Ok("title") => 1,
-            _ => 2,
-        });
-        if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
+        let over =
+            *OVER.get_or_init(
+                || match std::env::var("VICTORY_COPY_OVER_TITLE").as_deref() {
+                    Ok("0") => 0,
+                    Ok("title") => 1,
+                    _ => 2,
+                },
+            );
+        if over != 0
+            && crate::texture::title_written(to)
+            && !crate::texture::host_wrote(dst.resource as usize)
+        {
             // One a list uploaded, or a draw sampled, holds the title's.
-            if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
+            if over == 2
+                && !list.used(dst.resource as usize)
+                && !crate::texture::is_staged(dst.resource)
+            {
                 if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
@@ -1361,10 +1417,12 @@ fn read_back(
         return Err("a destination corner other than the footprint's");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
+    let (footprint, [size, row, rows, pitch]) =
+        dst.footprint.host_rows().ok_or("an unknown format")?;
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
-    let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
+    let data = buffer_range(dst.resource, dst.footprint.offset, bytes)
+        .ok_or("a destination outside its buffer")?;
     let index = crate::resource::readback_subresource(src.resource, src.footprint.offset as u32)?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
@@ -1393,8 +1451,14 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     unsafe {
-        list.list
-            .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+        list.list.CopyTextureRegion(
+            (&raw const to).cast(),
+            0,
+            0,
+            0,
+            (&raw const from).cast(),
+            host_box,
+        )
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
@@ -1453,7 +1517,11 @@ extern "system" fn resolve(
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
+            let format = if crate::resource::stands_in(dst) {
+                a.Format
+            } else {
+                DXGI_FORMAT(format as i32)
+            };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
@@ -1576,8 +1644,13 @@ extern "system" fn clear_dsv(
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
-            list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            list.list.ClearDepthStencilView(
+                dsv,
+                D3D12_CLEAR_FLAGS(flags as i32 & 3),
+                depth,
+                stencil,
+                rects,
+            )
         };
     }
     #[cfg(not(windows))]
@@ -1626,22 +1699,103 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _ = (this, x, y, z, flags);
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// `BeginQuery(heap, type, index)`: records a native marker only for valid
+/// occlusion work on the direct host list. Everything else keeps the
+/// synthetic control.
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    crate::query::audit_mark(true, this, heap, kind, index);
+    #[cfg(windows)]
+    if crate::query::native_on() {
+        if matches!(kind, 0 | 1) && !this.is_null() && list_type(this) == 0 {
+            crate::query::audit_native_eligible();
+            if !native_host(this) {
+                crate::query::audit_native_rejected(crate::query::reject::NO_HOST);
+                crate::query::audit_native_fallback();
+            } else {
+                with_state(this, |host, state| {
+                    // `with_state` already records held indirect work first;
+                    // close the current batch before the marker.
+                    state.synced();
+                    match crate::query::native_mark(
+                        heap,
+                        kind,
+                        index,
+                        this as usize,
+                        host.recording(),
+                        true,
+                    ) {
+                        Ok((native, query)) => {
+                            host.keep(&native);
+                            // SAFETY: an open direct list, a valid heap and index.
+                            unsafe { host.list.BeginQuery(&native, query, index) };
+                        }
+                        Err(reason) => {
+                            crate::query::audit_native_rejected(reason);
+                            crate::query::audit_native_fallback();
+                        }
+                    }
+                });
+            }
+        } else {
+            crate::query::audit_native_unsupported();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
 
-/// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
-/// each query's result into the buffer once the list has run. Timestamps
-/// (type 2) are the GPU clock then; occlusion counts (0) say a million
-/// samples passed and binary occlusion (1) visible, so nothing is culled
-/// by a query.
-/// shortcut: no query runs on the host GPU; results are plausible values,
-/// not measured ones (time spans come out as the submission's length).
+/// `EndQuery(heap, type, index)`: as [`begin_query`].
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    crate::query::audit_mark(false, this, heap, kind, index);
+    #[cfg(windows)]
+    if crate::query::native_on() {
+        if matches!(kind, 0 | 1) && !this.is_null() && list_type(this) == 0 {
+            crate::query::audit_native_eligible();
+            if !native_host(this) {
+                crate::query::audit_native_rejected(crate::query::reject::NO_HOST);
+                crate::query::audit_native_fallback();
+            } else {
+                with_state(this, |host, state| {
+                    state.synced();
+                    match crate::query::native_mark(
+                        heap,
+                        kind,
+                        index,
+                        this as usize,
+                        host.recording(),
+                        false,
+                    ) {
+                        Ok((native, query)) => {
+                            host.keep(&native);
+                            // SAFETY: an open direct list, a valid heap and index.
+                            unsafe { host.list.EndQuery(&native, query, index) };
+                        }
+                        Err(reason) => {
+                            crate::query::audit_native_rejected(reason);
+                            crate::query::audit_native_fallback();
+                        }
+                    }
+                });
+            }
+        } else {
+            crate::query::audit_native_unsupported();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
+
+/// `ResolveQueryData(heap, type, first, count, buffer, offset)`: by default
+/// writes plausible synthetic values once the list has run, so no query
+/// culls anything. With `VICTORY_NATIVE_OCCLUSION=1`, valid counted and binary
+/// occlusion ranges are resolved on the direct host list and land as measured
+/// values through the existing fenced write path. Unsupported shapes keep the
+/// synthetic control and never substitute zero for missing visibility.
 extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
@@ -1650,7 +1804,29 @@ extern "system" fn resolve_queries(
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
     const PIPELINE_STATISTICS: u32 = 3;
+    crate::query::audit_resolve_call(kind, count, heap);
+    #[cfg(windows)]
+    let mut native_eligible = false;
+    #[cfg(windows)]
+    if crate::query::native_on() {
+        if matches!(kind, OCCLUSION | BINARY)
+            && !this.is_null()
+            && list_type(this) == 0
+            && count > 0
+            && offset % 8 == 0
+        {
+            crate::query::audit_native_eligible();
+            native_eligible = true;
+        } else {
+            crate::query::audit_native_unsupported();
+        }
+    }
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
+        crate::query::audit_resolve_null_buffer(count);
+        #[cfg(windows)]
+        if native_eligible {
+            crate::query::audit_native_rejected(crate::query::reject::BUFFER);
+        }
         return;
     };
     let (what, bytes) = match kind {
@@ -1661,17 +1837,107 @@ extern "system" fn resolve_queries(
         _ => (Written::Value(0), 16),
     };
     let Some(end) = offset.checked_add(u64::from(count) * bytes) else {
+        crate::query::audit_resolve_overflow(count);
+        #[cfg(windows)]
+        if native_eligible {
+            crate::query::audit_native_rejected(crate::query::reject::RANGE);
+        }
         return;
     };
     if end > size {
+        crate::query::audit_resolve_out_of_bounds(count);
+        #[cfg(windows)]
+        if native_eligible {
+            crate::query::audit_native_rejected(crate::query::reject::RANGE);
+        }
         return;
     }
+
+    #[cfg(windows)]
+    let mut native_done = false;
+    #[cfg(windows)]
+    let mut native_back = None;
+    #[cfg(windows)]
+    if native_eligible {
+        if !native_host(this) {
+            crate::query::audit_native_rejected(crate::query::reject::NO_HOST);
+            crate::query::audit_native_fallback();
+        } else {
+            native_back = crate::query::readback(count);
+            if native_back.is_none() {
+                // `readback` already logged the failure and counted the fallback.
+                crate::query::audit_native_rejected(crate::query::reject::READBACK);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(back) = native_back {
+        with_state(this, |host, state| {
+            // `with_state` records held indirect work first; close the
+            // current batch before the resolve too.
+            state.synced();
+            match crate::query::native_resolve(
+                heap,
+                kind,
+                first,
+                count,
+                this as usize,
+                host.recording(),
+            ) {
+                Ok((native, query)) => {
+                    host.keep(&native);
+                    // SAFETY: a valid direct-list resolve into a fresh,
+                    // mapped readback whose lifetime is held by the writes.
+                    unsafe {
+                        host.list
+                            .ResolveQueryData(&native, query, first, count, &back.buffer, 0)
+                    };
+                    let fallback = if kind == BINARY { 1 } else { 1 << 20 };
+                    for i in 0..u64::from(count) {
+                        // SAFETY: the destination range was checked above.
+                        let at = unsafe { data.add((offset + i * 8) as usize) };
+                        host.defer_write(at, Written::Occlusion(back.clone(), i * 8, fallback), 8);
+                    }
+                    native_done = true;
+                    crate::query::audit_native_resolve(count);
+                }
+                Err(reason) => {
+                    crate::query::audit_native_rejected(reason);
+                    crate::query::audit_native_fallback();
+                }
+            }
+        });
+    }
+    #[cfg(windows)]
+    if native_done {
+        crate::query::audit_resolve_valid(
+            kind,
+            heap,
+            first,
+            count,
+            buffer,
+            offset,
+            data.cast_const(),
+            size,
+        );
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = (heap, first);
+
+    crate::query::audit_resolve_valid(
+        kind, heap, first, count, buffer, offset, data.cast_const(), size,
+    );
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
             // SAFETY: inside the buffer, checked above.
             let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
-            let what = if piece == 0 { what } else { Written::Value(0) };
+            let what = if piece == 0 {
+                what.clone()
+            } else {
+                Written::Value(0)
+            };
             defer_write(this, at as u64, what, 8);
         }
     }
@@ -1712,7 +1978,8 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             #[cfg(feature = "diagnostics")]
             {
                 // The shapes of the title's calls, each once.
-                static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+                static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> =
+                    std::sync::Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 let shape = (flags, control, address == 0);
                 if seen.len() < 64 && !seen.contains(&shape) {
@@ -1728,7 +1995,8 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
             // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            let barrier =
+                unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
             unsafe { list.list.ResourceBarrier(&[barrier]) };
         }
@@ -1766,7 +2034,10 @@ impl Upload {
 /// `E_NOTIMPL` as a pointer).
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
+    let Some(len) = usize::try_from(size)
+        .ok()
+        .and_then(|s| s.checked_add(align))
+    else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -1780,7 +2051,10 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    uploads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(block);
     at
 }
 
@@ -1817,7 +2091,9 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state(this, |list, s| {
+            s.set_viewports(list, items(viewports, count))
+        });
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
@@ -1861,7 +2137,9 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_binding(this, |s| s.set_constants(true, slot, items(values, count), offset));
+        with_binding(this, |s| {
+            s.set_constants(true, slot, items(values, count), offset)
+        });
     }
     pub(super) extern "system" fn graphics_constants(
         this: This,
@@ -1870,7 +2148,9 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_binding(this, |s| s.set_constants(false, slot, items(values, count), offset));
+        with_binding(this, |s| {
+            s.set_constants(false, slot, items(values, count), offset)
+        });
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
@@ -2047,7 +2327,11 @@ extern "system" fn execute_indirect(
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
-        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        let kind = if *kind == DISPATCH_SINGLE {
+            DISPATCH
+        } else {
+            *kind
+        };
         with_state_on(host_list_held(this), this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
@@ -2219,15 +2503,15 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
 pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut by = vec![Vec::new(); lists.len()];
-    waits.retain(|&(list, wait)| {
-        match lists.iter().position(|&l| l as usize == list) {
+    waits.retain(
+        |&(list, wait)| match lists.iter().position(|&l| l as usize == list) {
             Some(i) => {
                 by[i].push(wait);
                 false
             }
             None => true,
-        }
-    });
+        },
+    );
     by
 }
 
@@ -2297,7 +2581,8 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
         // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        let barrier =
+            unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
@@ -2320,8 +2605,12 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
+    let plain = match &what {
+        Written::Value(value) => Some(*value),
+        _ => None,
+    };
     defer_write(this, address, what, 8);
-    if let Written::Value(value) = what {
+    if let Some(value) = plain {
         value_written(this, address, value);
     }
 }
@@ -2456,8 +2745,8 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, begin_query as *const ()),            // 0xe0 BeginQuery
+    (29, end_query as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
@@ -2559,10 +2848,18 @@ mod tests {
         assert!(!p.is_null() && (p as usize).is_multiple_of(0x100));
         // SAFETY: 40 bytes were handed out.
         unsafe { p.write_bytes(0xab, 40) };
-        assert!(allocate_upload(list, 8, 0x30).is_null(), "not a power of two");
+        assert!(
+            allocate_upload(list, 8, 0x30).is_null(),
+            "not a power of two"
+        );
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
-        assert!(unsafe { &(*list.cast::<List>()).uploads }.lock().unwrap().is_empty());
+        assert!(
+            unsafe { &(*list.cast::<List>()).uploads }
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
@@ -2590,5 +2887,27 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    /// Invalid destinations and zero counts leave the title's bytes alone;
+    /// they must never look like a measured zero that could cull geometry.
+    #[test]
+    fn resolve_queries_invalid_ranges_write_nothing() {
+        let null = std::ptr::null();
+        let buffer = crate::resource::test_buffer(64);
+        let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
+            panic!("test buffer has no bytes");
+        };
+        assert_eq!(size, 64, "unexpected test buffer size");
+        // SAFETY: the test buffer holds 64 bytes.
+        unsafe { data.write_bytes(0x5a, 64) };
+        // Sixty-one results at offset zero are outside a 64-byte destination.
+        resolve_queries(null, null, 0, 0, 61, buffer, 0);
+        resolve_queries(null, null, 0, 0, 0, buffer, 0);
+        // SAFETY: the same 64 bytes.
+        let got = unsafe { std::slice::from_raw_parts(data, 64) };
+        assert!(got.iter().all(|&b| b == 0x5a));
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(buffer), 0);
     }
 }

@@ -288,7 +288,8 @@ default.
 | `VICTORY_BVH_MISS` | `0` | Rays miss every node while the builder is off; fixes purple plants but can darken rooms, off |
 | `VICTORY_LEVELS_ON_DEMAND` | `0` | Mip levels uploaded as needed; not adopted |
 | `VICTORY_SKIP_PIPELINES` | empty | Diagnostics-only skip by 16-digit shader hash; local A/B inconclusive |
-| `VICTORY_TARGET_RESERVE_PEAK` | `0` | Reserve headroom at peak render-target allocation; promising single run |
+| `VICTORY_TARGET_RESERVE_PEAK` | `0` | Reserve headroom at peak render-target allocation; current isolated T1000 A/B had corrupted textures, so it stays off |
+| `VICTORY_NEO_TEXTURE_ADMISSION` | `0` | Opt-in Neo first-upload admission guard; keeps first-time/unknown-size uploads from pushing over the DXGI budget |
 | `VICTORY_SLOT_EVICT` | `0` | Free idle host texture copies that descriptor slots still show; opt-in |
 | `VICTORY_SLOT_EVICT_PERCENT` | `85` | High percent of the adapter's runtime VRAM budget that starts eviction |
 | `VICTORY_SLOT_EVICT_LOW_PERCENT` | high - 10 | Lower percent that stops eviction; hysteresis avoids reupload churn |
@@ -298,10 +299,45 @@ default.
 | `VICTORY_INDIRECT_WINDOW` | `1` | Known-good indirect submission window; do not set to `0` |
 | `VICTORY_WINDOW_REUSE` | `1` | Reuse a mirror from the preceding 4 MiB cell for a transient vertex, index, or indirect read when it covers the full range. Persistent descriptors use their existing lookup. |
 | `VICTORY_INDIRECT_BATCH` | `2` | Known-good indirect batch size |
+| `VICTORY_QUERY_AUDIT` | `0` | Opt-in bounded counters for counted/binary begin, end and resolve traffic; no query behavior change |
+| `VICTORY_MEMORY_AUDIT` | `0` | Opt-in bounded room-decision and target-reserve lifecycle counters; no memory behavior change |
+| `VICTORY_NATIVE_OCCLUSION` | `0` | Opt-in Windows experimental native counted/binary occlusion on direct lists; off keeps the synthetic visible control. Invalid or unsupported queries stay synthetic. |
+| `VICTORY_D3D12_DEBUG` | `0` | Enable the D3D12 debug layer in diagnostics builds for direct-list validation; not a rendering setting. |
 | `VICTORY_RELAY` | `1` | Known-good relay mode; do not mix with Relay 2 measurements |
 | `--cpu-small-buffers-kib` | `64` | Known-good CPU comparison threshold |
 | `VICTORY_BVH_BUILDER` | Off | When off/unavailable, the runtime uses the fixed `0.6` diffuse indoor-light fallback |
 | `VICTORY_AMBIENT`, `VICTORY_AMBIENT_AIR` | Removed | Do not reintroduce; diffuse fill is fixed at `0.6` only for the RT-off path |
+
+### Memory evidence counters
+
+The diagnostics memory line, and the periodic release
+`memory audit frame=...` line when `VICTORY_MEMORY_AUDIT=1`, print bounded counts
+of texture-room decisions (explicit limit, floor, DXGI budget/reserve and
+no-budget fallback) and target-reserve lifecycle markers (before world,
+first-world pressure, steady, released headroom, phase entries and high-water
+targets/kept bytes). These are counters, not per-texture log lines, and do not
+change admission behavior. Use `-MemoryAudit` with `scripts\compare-4gb.ps1` to
+set the switch and print those lines from a receipt.
+
+### Native occlusion experiment
+
+`VICTORY_NATIVE_OCCLUSION=1` is an opt-in Windows prototype, not a rendering
+setting. It records counted/binary occlusion markers and resolves only on the
+direct host list, with per-index query type, list identity and list-recording
+generation checked before each operation. Held indirect work is flushed before
+a marker or resolve. Results land from a mapped readback through the existing
+fenced deferred-write path; no thread waits at the resolve. Ambiguous ranges,
+other list types, unsupported query kinds, list resets and failed readbacks
+keep the synthetic visible control or defer publication, never substituting an
+unavailable zero. `VICTORY_QUERY_AUDIT=1` reports bounded eligible, native, unsupported,
+rejected and rejection-reason counters without per-query logs, and records the
+heap pointer on mark/resolve samples. In diagnostics builds,
+`VICTORY_D3D12_DEBUG=1` enables the direct-list debug layer; its messages and
+exact allocation HRESULTs are logged. Live T1000 traffic reaches the prototype
+as direct-list counted queries, but the title's markers have no host list
+behind them, so every eligible operation is counted as rejected and falls back
+to synthetic visibility; no measured result is published and the switch stays
+off by default. See `docs/FACTS_LEDGER.md` F08 for receipts and caveats.
 
 ---
 
@@ -511,7 +547,9 @@ The harness:
 - sends startup Enter presses (controller A), optionally scripted movement;
 - waits for the first frame report with at least 500 draws;
 - measures for 180 seconds by default;
-- saves command lines, stdout, stderr and logs under `target\4gb-ab`.
+- saves command lines, stdout, stderr and logs under `target\4gb-ab`;
+- prints bounded query counters with `-QueryAudit` and memory/admission counters
+  with `-MemoryAudit`.
 
 Run one candidate at a time. Keep the same save and camera path.
 
