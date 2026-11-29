@@ -3750,7 +3750,7 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+            && crate::ambient::on(role)
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
@@ -3761,7 +3761,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3824,7 +3824,6 @@ impl State {
         let at = match role {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
-            Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
         };
         // Variants of the miss program bind the rays' image and the depth at
@@ -3933,12 +3932,31 @@ impl State {
                         })
                 })
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance => image,
+        };
+        // The rays' image alone, for a miss program whose tables hold no depth
+        // of the picture (`crate::ambient::without_depth`).
+        let without_depth = |of: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE| {
+            role == Role::Miss
+                && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && of.Format.0 == 26
+                && crate::ambient::without_depth(
+                    list,
+                    &Views {
+                        image,
+                        depth: image,
+                        size: [of.Width as u32, of.Height],
+                        depth_size: [of.Width as u32, of.Height],
+                    },
+                )
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
+            // With the image and no depth: the light around, without a
+            // direction, if that is asked for.
+            let bound = image.is_some_and(|(of, image)| without_depth(&of, image));
             if role == Role::Miss {
-                crate::ambient::note_miss(MissNote::NotReady);
+                crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
                 // Once per program: what its tables hold, so one run names
                 // the place of the rays' image and of the depth.
                 static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -3969,7 +3987,7 @@ impl State {
                     tracing::info!(program = %p.name, tables = %held.join("; "), "reflections stand-in: a miss program whose rays' image or depth was not found");
                 }
             }
-            return false;
+            return bound;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
@@ -3995,8 +4013,13 @@ impl State {
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        if of.Format.0 != format || !sizes || volume {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            // The image is the rays', the depth found is not the picture's.
+            if without_depth(&of, image) {
+                crate::ambient::note_miss(MissNote::Bound);
+                return true;
+            }
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
             }
@@ -4006,7 +4029,6 @@ impl State {
             image,
             depth,
             size: [of.Width as u32, of.Height],
-            slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
         });
         if ran && role == Role::Miss {
@@ -5343,7 +5365,7 @@ impl State {
         if kind == DISPATCH
             && !joined
             && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+            && crate::ambient::on(role)
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {

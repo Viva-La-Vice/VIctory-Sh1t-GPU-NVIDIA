@@ -788,6 +788,26 @@ fn log_memory() {
         mb(card[0]),
         mb(card[3]),
     );
+    let slot: Vec<u64> = crate::resource::SLOT_EVICT.iter().map(|s| s.load(Relaxed)).collect();
+    let state: Vec<u64> = crate::resource::SLOT_STATE.iter().map(|s| s.load(Relaxed)).collect();
+    tracing::info!(
+        "memory of idle slot eviction (VICTORY_SLOT_EVICT, off by default): {} host copies let go \
+         {:.0} MB, {} slots put back to waiting, {} copies back after eviction ({} back within 2 s, \
+         {} tenths of a second away in all), {} attempts given up because the texture was used or a slot still showed it; \
+         last pass: evicting {}, {} idle-looking textures, {} kept because a table showed a slot, \
+         {} blocked by index-picked or dynamic slots",
+        slot[0],
+        mb(slot[1]),
+        slot[2],
+        slot[3],
+        slot[4],
+        slot[5],
+        slot[6],
+        state[0],
+        state[3],
+        state[1],
+        state[2],
+    );
     {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
@@ -925,10 +945,11 @@ fn log_memory() {
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}",
+         reset since they were made: {}; cross-cell mirror lookups reused: {}",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         lists[3],
+        crate::shadow::CROSS_CELL_REUSES.load(Relaxed),
     );
 }
 

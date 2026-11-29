@@ -1002,6 +1002,25 @@ const COPIED_GRACE: u64 = 4;
 /// In [`HostHeap::tabled`]: a draw read the slot in that frame.
 const TABLED_READ: u32 = 1 << 31;
 
+/// Whether a slot's table stamp (the frame a draw's table last showed it,
+/// plus one, in 31 bits; 0 never) is later than frame `cutoff`, seen from
+/// frame `frame`. A stamp without [`TABLED_READ`] counts too (a table showed
+/// the slot; whether the shader read it then is not known): the answer errs
+/// toward "used", so eviction keeps a texture that is on screen.
+pub(crate) fn seen_since(stamp: u32, cutoff: u64, frame: u64) -> bool {
+    let stamp = stamp & !TABLED_READ;
+    if stamp == 0 {
+        return false;
+    }
+    let mask = !TABLED_READ;
+    let now = (frame as u32).wrapping_add(1) & mask;
+    let cut = (cutoff as u32).wrapping_add(1) & mask;
+    // Ages back from now, in the stamps' 31 bits.
+    let age = now.wrapping_sub(stamp) & mask;
+    let limit = now.wrapping_sub(cut) & mask;
+    age < limit
+}
+
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
 /// them through a table; of the latter, those a draw read again in the
@@ -2768,6 +2787,37 @@ impl HostHeap {
         self.unmake(index);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    /// The slots of this heap that show one of the host textures in `raws`,
+    /// as (index, raw texture, can-be-made-again, seen-since-cutoff). A slot
+    /// a draw reads through a table will be made again by that draw, so its
+    /// texture may be evicted; a dynamic slot or one a table has not shown
+    /// lately will not, so such a texture is blocked. `seen_since` protects
+    /// textures still on screen even when their last use is old: the slot
+    /// already shows them, so no draw asks for the copy again.
+    pub(crate) fn slots_showing(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        frame: u64,
+        cutoff: u64,
+    ) -> Vec<(u32, usize, bool, bool)> {
+        self.kept
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                // A lock to a slot: see `kept`.
+                let raw = {
+                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                };
+                raws.contains(&raw).then(|| {
+                    let i = i as u32;
+                    let ok = i < self.count && !self.sampler && self.tabled_lately(i, frame);
+                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame))
+                })
+            })
+            .collect()
     }
 
     /// Whether host slot `index` shows the placed texture the title's record
@@ -5640,6 +5690,24 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slot's table stamp is the frame plus one in 31 bits: "seen since the
+    /// cutoff" holds for a frame after it, also across the wrap, and never
+    /// for a slot never seen.
+    #[test]
+    fn a_slot_seen_by_a_table_after_the_cutoff_is_seen_since() {
+        let stamp = |frame: u64| (frame as u32).wrapping_add(1) & 0x7fff_ffff;
+        assert!(seen_since(stamp(1_000), 900, 1_010));
+        assert!(!seen_since(stamp(900), 900, 1_010), "at the cutoff is not after it");
+        assert!(!seen_since(stamp(800), 900, 1_010));
+        assert!(!seen_since(0, 900, 1_010), "never seen");
+        // The read bit set: the same.
+        assert!(seen_since(stamp(1_000) | TABLED_READ, 900, 1_010));
+        // Across the 31-bit wrap.
+        let top = (1u64 << 31) - 3;
+        assert!(seen_since(stamp(top + 5), top, top + 10));
+        assert!(!seen_since(stamp(top - 1), top, top + 10));
+    }
 
     #[test]
     fn shortened_view_mip_range_fits_the_host_texture() {

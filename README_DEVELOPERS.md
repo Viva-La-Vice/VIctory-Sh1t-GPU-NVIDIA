@@ -284,15 +284,117 @@ default.
 | `VICTORY_SERIES_S_540P` | `0` | 960x540 renderer 6 trial; unconfirmed |
 | `VICTORY_TEXTURE_DROP_MIPS` | `0` | Drop largest mips of suitable host textures; no local frame-time win; off |
 | `VICTORY_NAN_SCRUB` | `0` | Scrub NaN/infinity colours/image stores; black picture locally; off |
+| `VICTORY_AMBIENT_SPECULAR_BOUND` | `0` | Reflections with no scene depth take the light around instead of the sky; picture cleanup, off |
+| `VICTORY_BVH_MISS` | `0` | Rays miss every node while the builder is off; fixes purple plants but can darken rooms, off |
 | `VICTORY_LEVELS_ON_DEMAND` | `0` | Mip levels uploaded as needed; not adopted |
 | `VICTORY_SKIP_PIPELINES` | empty | Diagnostics-only skip by 16-digit shader hash; local A/B inconclusive |
 | `VICTORY_TARGET_RESERVE_PEAK` | `0` | Reserve headroom at peak render-target allocation; promising single run |
+| `VICTORY_SLOT_EVICT` | `0` | Free idle host texture copies that descriptor slots still show; opt-in |
+| `VICTORY_SLOT_EVICT_PERCENT` | `85` | High percent of the adapter's runtime VRAM budget that starts eviction |
+| `VICTORY_SLOT_EVICT_LOW_PERCENT` | high - 10 | Lower percent that stops eviction; hysteresis avoids reupload churn |
+| `VICTORY_SLOT_EVICT_MB` | `256` | Cap per sweep, clamped to 16..2048 MiB |
 | `VICTORY_DYNAMIC_WAIT` | `0` | Retry temporary view-table allocation as relay batches land; slower locally |
 | `VICTORY_TEXTURE_CACHE_MODE` | `off` | `record` / `read` host texture cache |
 | `VICTORY_INDIRECT_WINDOW` | `1` | Known-good indirect submission window; do not set to `0` |
+| `VICTORY_WINDOW_REUSE` | `1` | Reuse a mirror from the preceding 4 MiB cell for a transient vertex, index, or indirect read when it covers the full range. Persistent descriptors use their existing lookup. |
 | `VICTORY_INDIRECT_BATCH` | `2` | Known-good indirect batch size |
 | `VICTORY_RELAY` | `1` | Known-good relay mode; do not mix with Relay 2 measurements |
 | `--cpu-small-buffers-kib` | `64` | Known-good CPU comparison threshold |
+| `VICTORY_BVH_BUILDER` | Off | When off/unavailable, the runtime uses the fixed `0.6` diffuse indoor-light fallback |
+| `VICTORY_AMBIENT`, `VICTORY_AMBIENT_AIR` | Removed | Do not reintroduce; diffuse fill is fixed at `0.6` only for the RT-off path |
+
+---
+
+## GTX-compatible indoor light engine
+
+This fork has a functioning GTX-compatible indoor light engine for NVIDIA cards
+without usable DXR/BVH ray tracing. It was visually approved on a Quadro T1000
+4 GiB (compute 7.5, no Tensor Cores, no DXR/BVH builder) with renderer 6 at
+720p, Relay 1, `VICTORY_INDIRECT_WINDOW=1`, `VICTORY_INDIRECT_BATCH=2`, 64 KiB
+small CPU buffers, and the fixed host texture cache.
+
+- In `crates\victory-gpu\src\ambient.rs`, `DIFFUSE_LEVEL: f32 = 0.6` is the
+  fixed fill. `ambient::on(Role::Resolve | Role::Radiance)` returns
+  `!crate::pipeline::builder_runs()`, so the stand-in runs exactly when the
+  title's BVH builder is off or unavailable. `ambient::after()` passes
+  `(level = 0.0, constant = DIFFUSE_LEVEL)` for those two roles.
+- `Role::Miss` remains a separate reflection stand-in: it uses
+  `VICTORY_AMBIENT_SPECULAR` (default `1`) and is gated by
+  `specular().is_some() && !crate::pipeline::builder_runs()`.
+- The old `VICTORY_AMBIENT` and `VICTORY_AMBIENT_AIR` switches were removed
+  from `apps\victory\src\play.rs` (`SETTINGS` and `KEPT`), `Play-VIctory.cmd`,
+  `scripts\play.ps1`, `scripts\play-foxhound.ps1`, and
+  `crates\victory-gpu\src\host\menu.rs`. Do not add them back. The accepted
+  visual-probe command used `--set VICTORY_AMBIENT=constant:0.6` before this
+  behaviour was forced; that launch override is no longer needed.
+- This is a picture-correctness fallback, not a frame-time result. It does not
+  change renderer 6, Relay 1, indirect window/batch, the texture cache, card
+  budgets, lazy preludes, or the default-off slot eviction.
+- The approved level came from a prison-interior visual check on the T1000.
+  No Ampere/SM80/Tensor-specific path was tested or ported.
+
+---
+
+## Idle slot eviction
+
+`VICTORY_SLOT_EVICT=1` ports the pair of `victory-memory-stack` changes
+`0006` and `0007`. It is a memory experiment, not a frame-time default. The
+existing lazy preludes and card budgets are unchanged. GPU detiling and
+bindless usage feedback remain deferred.
+
+- `Host::video_memory()` supplies each adapter's own runtime local budget and
+  use. There is no vendor, VRAM size or compute-capability gate: any adapter
+  that reports a budget can use the feature, and one that reports none makes
+  it a no-op.
+- Eviction starts only above `VICTORY_SLOT_EVICT_PERCENT` and continues until
+  below `VICTORY_SLOT_EVICT_LOW_PERCENT`, at most `VICTORY_SLOT_EVICT_MB` per
+  sweep. A texture that returned within the last 60 seconds is protected.
+- Table stamps are read through `seen_since`: a texture a draw showed through
+  a descriptor table inside the idle window is kept, because its slot already
+  shows the old copy and its last-use stamp cannot say it is on screen.
+- Slots are nulled and put back in the waiting table before the copy is
+  taken. In-flight submissions keep the old D3D12 object alive through the
+  retire queue. If the texture is used while its slots are reset, or a title
+  slot still shows the copy because its memory was unmapped only moments
+  ago, the slots are made again immediately and nothing is dropped.
+- The `0007` lock-order fix is mandatory: `let_go_idle()` drops its
+  `textures()` guard before calling `slot_evict`, which takes that mutex
+  itself. Without the drop, the submitting thread deadlocks on itself.
+- The adaptive sweep can ask for a ten-minute idle time when there is room;
+  the frame/time ring covers two minutes, so this feature uses the stricter
+  two-minute window rather than claiming a frame cutoff it cannot know.
+
+Telemetry is in the `memory of idle slot eviction` line from `copystat`:
+copies freed and their MB, slots reset, copies that came back, those back
+within two seconds, attempted evictions given up, and the last pass's
+evicting/kept/blocked counts.
+
+---
+
+## Lighting-only upstream fixes
+
+Two clean picture fixes were ported from the fresh
+`trustno1-coder/VIctory-NVIDIA` clone. Both are opt-in and neither changes the
+renderer 6 / Relay 1 / 64 KiB A/B baseline.
+
+- `88e34a4`, `VICTORY_AMBIENT_SPECULAR_BOUND=1`: when `CS_RayMiss` has the
+  rays' image among its tables but no depth of the picture, `draw.rs` now
+  calls `ambient::without_depth` instead of giving up. A new `BOUND`
+  compute pass writes the light around (the gathered points when available,
+  otherwise the slow cell mean) into the reflection image. The existing
+  screen-space resolve still writes over what it finds. The pass is optional
+  at pipeline creation; if it fails to compile the other stand-ins stand.
+  Telemetry adds a `without a depth` count to the ten-second reflections line.
+- `0721b91`, `VICTORY_BVH_MISS=1`: `emit/intersect.rs` returns a miss for every
+  node while `VICTORY_BVH_BUILDER` is off, so a walk cannot read unbuilt
+  structure memory. This is in the shader cache key. Upstream reported
+  unchanged FPS and greener vegetation, but also slightly darker dim rooms,
+  so the launcher default here is `0`. Enable it only for a vegetation check.
+
+The fixed diffuse fallback is documented in “GTX-compatible indoor light
+engine” above; these two switches are separate picture fixes. The geometric-mean
+and alpha/reflection bound work in Azter's `2653166` was not ported; it mixes
+with RT and 8 GB memory tuning. The locally rejected NaN scrub stays off.
 
 ---
 
@@ -393,7 +495,10 @@ Candidates:
 | --- | --- |
 | `OnDemand` | `VICTORY_LEVELS_ON_DEMAND=1` |
 | `HalfResolution` | `VICTORY_SERIES_S_540P=1` |
+| `DropMips` | `VICTORY_TEXTURE_DROP_MIPS=2`, using the setting measured in [Dathinel/victory-4gb#3](https://github.com/Dathinel/victory-4gb/issues/3) |
 | `RayTracingWork` | skip remaining BVH/ray-work hashes |
+| `SmallWindows` | `VICTORY_WINDOW_KB=256` and `VICTORY_WINDOW_TAILS=1`, smaller mirrors of title memory |
+| `IdlePools` | `VICTORY_MAX_PRELUDES=32` and `VICTORY_STAGING_KEPT=4`, based on [WASDeKeys/victory-low-end-pc](https://github.com/WASDeKeys/victory-low-end-pc) |
 | `TextureWait` | disable `VICTORY_TEXTURE_NO_WAIT` |
 | `TargetReserve` | `VICTORY_TARGET_RESERVE_PEAK=1` |
 | `DynamicWait` | `VICTORY_DYNAMIC_WAIT=1` |

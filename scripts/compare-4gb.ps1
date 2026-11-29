@@ -1,22 +1,36 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Exe,
+    [string]$Binary,
+    [string]$CaptureDir = $env:VICTORY_CAPTURE,
     [ValidateRange(30, 900)][int]$Seconds = 180,
     [ValidateRange(30, 900)][int]$StartupSeconds = 240,
     [string]$DataDir = "$env:USERPROFILE\AppData\Local\victory\data",
     [string]$CacheDir = "$env:USERPROFILE\AppData\Local\victory\cache",
+    [string]$TextureCacheDir = "$env:TEMP\victory-texcache",
+    [ValidateSet('off', 'record', 'read')][string]$TextureCacheMode = 'off',
     [string]$SettingsFile = "$env:USERPROFILE\AppData\Local\victory\victory-settings.txt",
     [ValidateSet('Both', 'Baseline', 'Candidate')][string]$Variant = 'Both',
-    [ValidateSet('OnDemand', 'HalfResolution', 'RayTracingWork', 'TextureWait', 'TargetReserve', 'DynamicWait')][string]$Candidate = 'OnDemand',
+    [ValidateSet('OnDemand', 'HalfResolution', 'DropMips', 'RayTracingWork', 'TextureWait', 'TargetReserve', 'DynamicWait', 'SlotEvict', 'WindowsDefault', 'WindowGridOnly', 'WindowTailsOnly', 'SmallWindows', 'IdlePools', 'LegacyWindowLookup')][string[]]$Candidate = 'OnDemand',
     [switch]$ScriptedInput
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$binary = Join-Path $repo 'target\release\victory.exe'
+$binary = if ($Binary) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Binary) } else {
+    Join-Path $repo 'target\release\victory.exe'
+}
 $exePath = (Get-Item -LiteralPath $Exe).FullName
 $dataPath = (Get-Item -LiteralPath $DataDir).FullName
 $cachePath = (Get-Item -LiteralPath $CacheDir).FullName
+if ($TextureCacheMode -ne 'off' -and -not (Test-Path -LiteralPath $TextureCacheDir -PathType Container)) {
+    throw "The texture cache directory was not found: $TextureCacheDir"
+}
+$textureCachePath = if (Test-Path -LiteralPath $TextureCacheDir) {
+    (Get-Item -LiteralPath $TextureCacheDir).FullName
+} else {
+    $TextureCacheDir
+}
 $settingsPath = (Get-Item -LiteralPath $SettingsFile).FullName
 if (-not (Test-Path -LiteralPath (Join-Path $dataPath '7952987A\saves') -PathType Container)) {
     throw "The existing VIctory saves were not found under $dataPath. Pass the data directory used by the previous runs."
@@ -25,7 +39,7 @@ if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
     throw 'Build the release executable with cargo build --release --locked -p victory.'
 }
 
-$runRoot = Join-Path $repo ('target\4gb-ab\' + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-$PID")
+$runRoot = Join-Path $repo ('target\4gb-ab\' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + "-$PID")
 New-Item -ItemType Directory -Path $runRoot | Out-Null
 $variants = switch ($Variant) {
     'Both' { 'Baseline'; $Candidate }
@@ -41,8 +55,8 @@ $base = @(
     '--set', ('"VICTORY_CACHE_DIR=' + $cachePath + '"'),
     '--set', 'VICTORY_SERIES_S_TEMPORAL=1',
     '--set', 'VICTORY_RELAY=1',
-    '--set', 'VICTORY_TEXTURE_CACHE_MODE=off',
-    '--set', 'VICTORY_TEXTURE_DROP_MIPS=0',
+    '--set', ('"VICTORY_TEXTURE_CACHE_DIR=' + $textureCachePath + '"'),
+    '--set', "VICTORY_TEXTURE_CACHE_MODE=$TextureCacheMode",
     '--set', 'VICTORY_NAN_SCRUB=0',
     '--set', 'VICTORY_BVH_BUILDER=0',
     '--set', 'VICTORY_RT_RESOLVE=0',
@@ -67,12 +81,19 @@ foreach ($name in $variants) {
     $textureNoWait = [int]($name -ne 'TextureWait')
     $targetReservePeak = [int]($name -eq 'TargetReserve')
     $dynamicWait = [int]($name -eq 'DynamicWait')
+    $slotEvict = [int]($name -eq 'SlotEvict')
+    $dropMips = 2 * [int]($name -eq 'DropMips')
     $settings = @(
+        '--set', "VICTORY_TEXTURE_DROP_MIPS=$dropMips",
         '--set', "VICTORY_LEVELS_ON_DEMAND=$levels",
         '--set', "VICTORY_SERIES_S_540P=$halfRes",
         '--set', "VICTORY_TEXTURE_NO_WAIT=$textureNoWait",
         '--set', "VICTORY_TARGET_RESERVE_PEAK=$targetReservePeak",
-        '--set', "VICTORY_DYNAMIC_WAIT=$dynamicWait"
+        '--set', "VICTORY_DYNAMIC_WAIT=$dynamicWait",
+        '--set', "VICTORY_SLOT_EVICT=$slotEvict",
+        '--set', "VICTORY_SLOT_EVICT_PERCENT=60",
+        '--set', "VICTORY_SLOT_EVICT_LOW_PERCENT=50",
+        '--set', "VICTORY_SLOT_EVICT_MB=256"
     )
     if ($name -eq 'RayTracingWork') {
         $rtWork = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'rt_work_off_hashes.txt') -Raw).Trim()
@@ -85,6 +106,22 @@ foreach ($name in $variants) {
         $rtWork = ($rtWork.Split(',') | Where-Object { $_ -notin $lightProbes }) -join ','
         # Keep the launcher's existing heat-haze and decal-defrag exclusions.
         $settings += @('--set', "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298,$rtWork")
+    }
+    if ($name -in 'WindowsDefault', 'WindowGridOnly', 'WindowTailsOnly', 'SmallWindows') {
+        $grid = if ($name -in 'WindowGridOnly', 'SmallWindows') { 256 } else { 4096 }
+        $tails = [int]($name -in 'WindowTailsOnly', 'SmallWindows')
+        $settings += @('--set', "VICTORY_WINDOW_KB=$grid", '--set', "VICTORY_WINDOW_TAILS=$tails")
+    }
+    if ($name -eq 'IdlePools') {
+        $settings += @('--set', 'VICTORY_MAX_PRELUDES=32', '--set', 'VICTORY_STAGING_KEPT=4')
+    }
+    if ($name -eq 'LegacyWindowLookup') {
+        $settings += @('--set', 'VICTORY_WINDOW_REUSE=0')
+    }
+    if ($CaptureDir) {
+        $frames = Join-Path $CaptureDir $name
+        $frames = (New-Item -ItemType Directory -Path $frames -Force).FullName
+        $settings += @('--set', ('"VICTORY_CAPTURE=' + $frames + '"'), '--set', 'VICTORY_CAPTURE_WORLD=1')
     }
     $arguments = ($base + $settings) -join ' '
     $stdout = Join-Path $runRoot "$name.stdout.txt"
@@ -116,7 +153,7 @@ foreach ($name in $variants) {
             $reader.Dispose()
         }
         if ($gameplayStarted) {
-            Write-Host "$name is rendering the scene. Measuring for $Seconds seconds."
+            Write-Host "$name reached 500 draws per frame. Collecting timings for $Seconds seconds."
             $finishedEarly = $process.WaitForExit($Seconds * 1000)
         } else {
             $finishedEarly = $process.HasExited
@@ -129,7 +166,9 @@ foreach ($name in $variants) {
                 } catch {
                     if (-not $process.HasExited) { throw }
                 }
-                if (-not $process.WaitForExit(15000)) { throw "Could not stop $name (PID $($process.Id))." }
+                if (-not $process.WaitForExit(45000) -and -not $process.HasExited) {
+                    throw "Could not stop $name (PID $($process.Id))."
+                }
             }
         }
         $exitCode = $process.ExitCode

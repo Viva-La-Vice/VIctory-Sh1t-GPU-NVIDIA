@@ -5188,6 +5188,8 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// (the slot shows the window its view found when it was made, and the
 /// pass that brings it up to date must find the same one). A draw needs no
 /// such thing: it binds the copy it found and brings that copy up to date.
+/// With `VICTORY_WINDOW_REUSE=0`, only the finer-grid and tail modes reuse
+/// windows here, restricted to the cell where the ask begins.
 /// Named by the ask alone, every draw's range was a window of its own
 /// wherever the windows are cut finer than 4 MiB: draws that bind
 /// different ranges of the same memory then each copied their range, and
@@ -5196,12 +5198,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// against 120 MB, 7,087 write-watch askings against 2,600, and 5,263
 /// windows (4.5 GB) let go in two minutes against 393 in a whole run.
 pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    // With whole windows (the default) there is one window to a cell and
-    // nothing to choose: exactly `find`.
-    if !fine() {
-        return find(address, len);
-    }
-    lookup(address, len, true)
+    lookup(address, len, len > 1 && (reuse_windows() || fine()))
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -5436,6 +5433,12 @@ fn fine() -> bool {
     tails() || window() < WINDOW
 }
 
+/// Allow transient draws to reuse mirrors that begin in the preceding cell.
+fn reuse_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_REUSE").is_none_or(|v| v != "0"))
+}
+
 /// For the memory line: the bytes of title memory the windows alive lie
 /// over (each byte once), beside the windows' own bytes in
 /// [`memory`]: the difference is memory that is in more than one window,
@@ -5547,9 +5550,43 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+#[cfg(feature = "diagnostics")]
+pub(crate) static CROSS_CELL_REUSES: AtomicU64 = AtomicU64::new(0);
+
+fn existing_window(
+    map: &BTreeMap<(u64, u64), Arc<Shadow>>,
+    address: u64,
+    end: u64,
+    named: (u64, u64),
+    tail: bool,
+    any: bool,
+) -> Option<Arc<Shadow>> {
+    let cell = address & !(WINDOW - 1);
+    let key = if tail {
+        longest_tail(map.range((cell, 0)..=(address, u64::MAX)).map(|(&key, _)| key), address, end)
+    } else if any {
+        if !fine() && let Some(shadow) = map.get(&named) {
+            return Some(shadow.clone());
+        }
+        let first = if reuse_windows() { cell.saturating_sub(WINDOW) } else { cell };
+        let candidates = map.range((first, 0)..=(address, u64::MAX))
+            .filter(|(key, shadow)| key.0 >= cell || shadow.place.is_none())
+            .map(|(&key, _)| key);
+        let key = holder(candidates, address, end);
+        #[cfg(feature = "diagnostics")]
+        if key.is_some_and(|(start, _)| start < cell) {
+            CROSS_CELL_REUSES.fetch_add(1, Ordering::Relaxed);
+        }
+        key
+    } else {
+        Some(named)
+    };
+    map.get(&key?).cloned()
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
-    let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let tail = unsized_ask && tails();
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -5568,30 +5605,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     };
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
-            note(shadow);
-            return Some(shadow.clone());
+        if let Some(shadow) = existing_window(&map, address, end, named, tail, any) {
+            note(&shadow);
+            return Some(shadow);
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
-    };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
+    if let Some(shadow) = existing_window(&map, address, end, named, tail, any) {
+        note(&shadow);
+        return Some(shadow);
     }
+    let (start, len) = if tail { tail_of(address, end) } else { named };
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
@@ -5837,6 +5863,10 @@ mod window_tests {
         // Of two as long, the one that begins lower.
         let two = [(cell + 0x8_0000, 0x8_0000), (cell + 0x4_0000, 0x8_0000)];
         assert_eq!(holder(two.into_iter(), ask, end), Some((cell + 0x4_0000, 0x8_0000)));
+
+        let preceding = (cell - WINDOW, 2 * WINDOW);
+        assert_eq!(holder([preceding].into_iter(), ask, end), Some(preceding));
+        assert_eq!(holder([preceding].into_iter(), ask, cell + WINDOW + 1), None);
     }
 
     /// What windows lie over counts each byte once.

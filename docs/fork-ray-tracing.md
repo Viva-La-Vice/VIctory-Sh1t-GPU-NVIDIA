@@ -3,8 +3,8 @@
 Status, 2026-11-25, midday: **with `VICTORY_BVH_BUILDER=1` rooms get their
 indirect light** (runs light-10, light-11, n19), for some 40 ms more of the
 card's time a frame (the dorm: 75 of 90 ms busy against 34 of 64). Off by
-default. **`VICTORY_AMBIENT=1`** puts an estimate of that light in its place
-for next to nothing (below).
+default. The runtime applies fixed 0.6 diffuse ambient lighting whenever the
+builder is off or unavailable.
 
 ## What the title does
 
@@ -140,27 +140,13 @@ dispatches, faults and what came.
 Without structures every ray misses. The title's program that resolves the
 diffuse light of its screen probes (`CS_ScreenProbes_TemporalResolve_*`, list
 184 of a frame) then leaves the sky's light outdoors, nothing indoors, and in
-blocks of tiles what the probes' memory held. `VICTORY_AMBIENT=<share>` raises
-it to an estimate right after that program: the title keeps, for its own screen
-traces, the light visible surfaces send out (`CS_CacheScreenSpaceRadiance`,
-1280x720, the frame before); its mean in 64x36 cells is gathered at 160x90
-points, each cell weighted by the share of the surroundings it covers, as a
-directional value; each pixel takes it between the points by depth, with its
-normal and a shade in creases. So level and tint follow the hour, the room and
-its lamps. What the program left counts up to four times the estimate.
+blocks of tiles what the probes' memory held. The runtime applies a fixed
+diffuse level of 0.6 just after this resolve, using beloooo's depth-based crease
+shading (VIctory-Belobug-AMD 06031237, 4f45ab88, cd9f78ce).
 
-Where it can be put, and the crease shade, are beloooo's (VIctory-Belobug-AMD
-06031237, 4f45ab88, cd9f78ce); `VICTORY_AMBIENT=constant:<level>` is that
-fork's constant.
-
-| variable | does |
-|---|---|
-| `VICTORY_AMBIENT=<share>` | the estimate, 1 all of it (unset: the title's own) |
-| `VICTORY_AMBIENT=constant:<level>` | the same light everywhere |
-| `VICTORY_AMBIENT_SHADE=<strength>,<metres>` | the creases (1,0.6) |
-| `VICTORY_AMBIENT_AIR=<multiple>` | what the air scatters is bounded by a multiple of the light around (off: the brown veil in the day room stays with it, light-14) |
-
-It is off while the builder runs.
+`VICTORY_AMBIENT_SHADE=<strength>,<metres>` sets the crease shading
+(default `1,0.6`). Reflections can still use the frame's visible light through
+`VICTORY_AMBIENT_SPECULAR`.
 
 ## Where to look
 

@@ -1297,6 +1297,11 @@ struct Hosted {
     refused: std::sync::atomic::AtomicBool,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    /// When its host copy was let go with its slots ([`slot_evict`]), as a
+    /// moment (0: not since it came back), and when it last came back after
+    /// that (0: never).
+    slot_evicted: std::sync::atomic::AtomicU64,
+    slot_returned: std::sync::atomic::AtomicU64,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -1868,6 +1873,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
+        // A copy taken by `slot_evict` is back. Note the bad victims and give
+        // this texture a minute before it may be taken again.
+        let evicted = r.host.slot_evicted.swap(0, Relaxed);
+        if evicted != 0 {
+            let now = crate::host::moment();
+            SLOT_EVICT[3].fetch_add(1, Relaxed);
+            SLOT_EVICT[4].fetch_add(u64::from(!crate::host::long_ago(evicted, FAST_BACK_MS, 0)), Relaxed);
+            SLOT_EVICT[5].fetch_add(now.wrapping_sub(evicted) & 0xffff_ffff, Relaxed);
+            r.host.slot_returned.store(now.max(1), Relaxed);
+        }
     }
     let now = crate::host::moment();
     if r.host.used.load(Relaxed) != now {
@@ -2127,6 +2142,257 @@ pub(crate) fn room_line(budget: u64) -> u64 {
 #[cfg(any(windows, test))]
 fn line_for(budget: u64) -> u64 {
     budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
+}
+
+/// Counts of [`slot_evict`]: host copies let go though title slots showed
+/// them, their bytes, slots put back to waiting, copies made again after
+/// that, of those the ones back within [`FAST_BACK_MS`] (bad victims), the
+/// summed low bits of their time away, and attempts given up because the
+/// texture was used while its slots were being reset or a title slot still
+/// showed the copy (`VICTORY_TEXTURE_AWAY_MS`).
+#[cfg(windows)]
+pub(crate) static SLOT_EVICT: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// [`slot_evict`] as of its last pass that looked at textures: whether it is
+/// evicting (between its two lines, on the way down); of the idle-looking
+/// textures (the last, their count), those kept because a draw's table
+/// showed one of their slots within the idle time, and those it may not
+/// take because a slot shaders pick by index (or a dynamic one, or one no
+/// table showed lately) shows them.
+#[cfg(windows)]
+pub(crate) static SLOT_STATE: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A texture back within this time was a bad victim; one that came back is
+/// not a victim again for [`PROTECT_MS`].
+#[cfg(windows)]
+const FAST_BACK_MS: u64 = 2_000;
+#[cfg(windows)]
+const PROTECT_MS: u64 = 60_000;
+
+/// `VICTORY_SLOT_EVICT=1`: the card's own runtime budget and use, read from
+/// this process's adapter, decide when idle host copies of textures the
+/// title fills may go even though title slots a draw reads through a table
+/// still show them. Eviction starts over `VICTORY_SLOT_EVICT_PERCENT`
+/// (default 85) and continues until the card is under
+/// `VICTORY_SLOT_EVICT_LOW_PERCENT` (default high - 10), at most
+/// `VICTORY_SLOT_EVICT_MB` (default 256) a sweep. Off by default, and never
+/// used when the adapter reports no budget.
+#[cfg(windows)]
+fn slot_evict_settings() -> Option<(u64, u64, u64)> {
+    static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1")).then(|| {
+            let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(85).clamp(50, 97);
+            let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT")
+                .unwrap_or(high.saturating_sub(10))
+                .clamp(40, high - 1);
+            (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)
+        })
+    })
+}
+
+/// How many bytes of `used` are beyond `percent` of `budget`.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn excess(budget: u64, used: u64, percent: u64) -> u64 {
+    used.saturating_sub(budget / 100 * percent)
+}
+
+/// What a [`slot_evict`] pass does. It starts only above `high` percent and
+/// then continues, a capped step at a time, until below `low` percent: the
+/// card does not sit on one line, freeing and making copies again every
+/// sweep.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn slot_plan(evicting: bool, budget: u64, used: u64, high: u64, low: u64, cap: u64) -> (bool, u64) {
+    if budget == 0 {
+        return (false, 0);
+    }
+    if !evicting && used <= budget / 100 * high {
+        return (false, 0);
+    }
+    match excess(budget, used, low) {
+        0 => (false, 0),
+        need => (true, need.min(cap)),
+    }
+}
+
+/// The latest frame of `ring` (frame, milliseconds, oldest first) at or
+/// before `at_ms`; `None` if the ring does not reach back that far.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option<u64> {
+    ring.iter().rev().find(|&&(_, ms)| ms <= at_ms).map(|&(frame, _)| frame)
+}
+
+/// The addresses of the oldest of `copies` (address, last use, bytes),
+/// sorted, whose bytes first cover `need`.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
+    copies.sort_by_key(|&(_, used, _)| used);
+    let mut sum = 0u64;
+    let mut out: Vec<usize> = copies
+        .into_iter()
+        .take_while(|&(_, _, bytes)| {
+            let more = sum < need;
+            sum += bytes;
+            more
+        })
+        .map(|(at, ..)| at)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// The span of the (frame, time) ring: one point a sweep, at most once a
+/// second, for two minutes. The adaptive sweep may ask for ten minutes when
+/// there is room; the frame stamps cannot say which frame that was, so the
+/// stricter two-minute span is used here.
+#[cfg(windows)]
+const SLOT_RING_MS: u64 = 120_000;
+
+/// Lets go of idle host copies of textures the title fills that only title
+/// slots hold (the ones a draw reads through a table), under pressure. The
+/// slots go back to waiting first (null views: nothing reads the resource
+/// through them any more, and the old resource is retired by the heap, which
+/// waits for running submissions), then the copy is taken under its lock if
+/// still idle and held by no list; else the slots are made again at once.
+/// A list holds a copy by `Arc` (`strong_count`): such a texture is never
+/// taken. A draw that reads a slot makes the copy again from title memory
+/// ([`hosted`]). A texture a table showed within the idle time is kept: its
+/// slot already shows the old copy, so its last use says nothing about
+/// whether it is on screen.
+#[cfg(windows)]
+fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (Some((high, low, cap)), Some([budget, used, ..])) = (slot_evict_settings(), video) else {
+        return;
+    };
+    if budget == 0 {
+        return;
+    }
+    let idle_ms = idle_ms.min(SLOT_RING_MS);
+    // Frames by time: what frame "`idle_ms` ago" was, for the slots' table
+    // stamps, which count frames.
+    static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+    let now_ms = crate::host::now_ms();
+    let frame = crate::frame::current();
+    let cutoff = {
+        let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+        ring.push_back((frame, now_ms));
+        while ring.len() > 120 {
+            ring.pop_front();
+        }
+        frame_at(&ring, now_ms.saturating_sub(idle_ms))
+    };
+    static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
+    EVICTING.store(on, Relaxed);
+    SLOT_STATE[0].store(u64::from(on), Relaxed);
+    if need == 0 {
+        return;
+    }
+    // Not yet a frame `idle_ms` back: nothing is known idle by its slots.
+    let Some(cutoff) = cutoff else {
+        return;
+    };
+    let mut copies = Vec::new();
+    let mut raws = std::collections::HashMap::new();
+    {
+        // Scoped: the descriptor calls below lock other tables, and this
+        // table must not be held twice by the submitting thread (0007).
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: a texture leaves the table before it is freed.
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc) || crate::texture::host_wrote(at) {
+                continue;
+            }
+            let back = r.host.slot_returned.load(Relaxed);
+            if back != 0 && !crate::host::long_ago(back, PROTECT_MS, 0) {
+                continue;
+            }
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((host, _)) = made.as_ref() {
+                let stamp = r.host.used.load(Relaxed);
+                if crate::host::long_ago(stamp, idle_ms, frames)
+                    && std::sync::Arc::strong_count(host) == 1
+                {
+                    copies.push((at, stamp, host.bytes));
+                    raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
+                }
+            }
+        }
+    }
+    if copies.is_empty() {
+        return;
+    }
+    let (slots, kept, blocked) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    SLOT_STATE[3].store(raws.len() as u64, Relaxed);
+    SLOT_STATE[2].store(blocked, Relaxed);
+    SLOT_STATE[1].store(kept, Relaxed);
+    copies.retain(|&(at, ..)| slots.contains_key(&at));
+    let (mut n, mut bytes) = (0u64, 0u64);
+    for at in oldest_covering(copies, need) {
+        // SAFETY: as above.
+        let r = unsafe { &*(at as *const Resource) };
+        let here = &slots[&at];
+        let reset = crate::descriptor::evict_slots(at, here);
+        SLOT_EVICT[2].fetch_add(reset, Relaxed);
+        if reset != here.len() as u64 {
+            // A slot is still showing this copy (its title memory was
+            // unmapped only moments ago, `VICTORY_TEXTURE_AWAY_MS`). Dropping
+            // it now would leave that slot looking at a retired texture. Any
+            // slots already reset go back to waiting at once.
+            SLOT_EVICT[6].fetch_add(1, Relaxed);
+            crate::descriptor::texture_made(at);
+            continue;
+        }
+        let gone = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = made.as_ref().is_some_and(|(host, _)| {
+                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames)
+                    && std::sync::Arc::strong_count(host) == 1
+            });
+            if idle {
+                // Under the lock: the next use must not find the staging
+                // state of the texture let go (it says "uploaded").
+                crate::texture::unstage(at as This);
+                r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
+                made.take()
+            } else {
+                None
+            }
+        };
+        match gone {
+            Some((host, _)) => {
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                SLOT_EVICT[0].fetch_add(1, Relaxed);
+                SLOT_EVICT[1].fetch_add(host.bytes, Relaxed);
+                n += 1;
+                bytes += host.bytes;
+                crate::host::retire(host);
+            }
+            None => {
+                // Used meanwhile: its slots are made again before the next
+                // submission.
+                SLOT_EVICT[6].fetch_add(1, Relaxed);
+                crate::descriptor::texture_made(at);
+            }
+        }
+    }
+    if n > 0 {
+        crate::host::trail(|| {
+            format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10)
+        });
+    }
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -2483,6 +2749,10 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    // 0007: `slot_evict` takes `textures()` itself. Holding `all` here would
+    // make the submitting thread wait on its own mutex and hang the title.
+    drop(all);
+    slot_evict(memory, idle_ms, IDLE_FRAMES);
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -3055,6 +3325,8 @@ fn hand_out_resource(
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
+            slot_evicted: std::sync::atomic::AtomicU64::new(0),
+            slot_returned: std::sync::atomic::AtomicU64::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -3668,6 +3940,38 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Between the lines nothing starts; over the high one eviction starts
+    /// and takes the excess over the low one, a capped step at a time, until
+    /// the card is under the low one. With no adapter budget it does nothing.
+    #[test]
+    fn slot_eviction_starts_high_and_stops_low() {
+        let (budget, high, low, cap) = (1000, 85, 75, 50);
+        assert_eq!(super::slot_plan(false, 0, 1_000, high, low, cap), (false, 0));
+        assert_eq!(super::slot_plan(false, budget, 800, high, low, cap), (false, 0));
+        assert_eq!(super::slot_plan(false, budget, 850, high, low, cap), (false, 0));
+        assert_eq!(super::slot_plan(false, budget, 900, high, low, cap), (true, 50));
+        assert_eq!(super::slot_plan(false, budget, 860, high, low, cap), (true, 50));
+        assert_eq!(super::slot_plan(true, budget, 800, high, low, cap), (true, 50));
+        assert_eq!(super::slot_plan(true, budget, 770, high, low, cap), (true, 20));
+        assert_eq!(super::slot_plan(true, budget, 750, high, low, cap), (false, 0));
+        assert_eq!(super::slot_plan(false, budget, 840, high, low, cap), (false, 0));
+    }
+
+    #[test]
+    fn the_frame_ring_says_the_frame_at_a_time_back() {
+        let ring: std::collections::VecDeque<(u64, u64)> = [(100, 1_000), (114, 2_000), (130, 3_000)].into();
+        assert_eq!(super::frame_at(&ring, 2_500), Some(114));
+        assert_eq!(super::frame_at(&ring, 3_000), Some(130));
+        assert_eq!(super::frame_at(&ring, 999), None, "the ring does not reach back that far");
+    }
+
+    #[test]
+    fn slot_victims_are_the_oldest_that_cover_the_need() {
+        let victims = super::oldest_covering(vec![(10, 300, 40), (20, 100, 30), (30, 200, 50)], 70);
+        assert_eq!(victims, vec![20, 30]);
+        assert_eq!(super::oldest_covering(vec![(20, 100, 30)], 70), vec![20]);
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

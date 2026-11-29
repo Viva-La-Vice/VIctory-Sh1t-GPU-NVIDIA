@@ -74,9 +74,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // image stores before the title's blur and temporal passes see them.
     ("VICTORY_NAN_SCRUB", "0"),
     // Light without the title's ray tracing
-    ("VICTORY_AMBIENT", "0.8"),
-    ("VICTORY_AMBIENT_AIR", "1.5"),
     ("VICTORY_AMBIENT_SPECULAR", "1"),
+    // Off here: upstream turns on missing-node rays for purple vegetation,
+    // but that also loses nearby bounce light in dim rooms. Opt in with
+    // --set VICTORY_BVH_MISS=1 when checking vegetation only.
+    ("VICTORY_BVH_MISS", "0"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
     // Left out: the decal heap's defragmentation and the heat-haze pass
@@ -103,6 +105,16 @@ const KEPT: &[&str] = &[
     "VICTORY_TEXTURE_CACHE_MODE",
     "VICTORY_TEXTURE_CACHE_MAX_MB",
     "VICTORY_TEXTURE_CACHE_RAM_MB",
+    // Opt-in idle slot eviction: keep the adapter budget thresholds across an
+    // F1 restart, whether set outside `play` or through `--set`.
+    "VICTORY_SLOT_EVICT",
+    "VICTORY_SLOT_EVICT_PERCENT",
+    "VICTORY_SLOT_EVICT_LOW_PERCENT",
+    "VICTORY_SLOT_EVICT_MB",
+    // Opt-in lighting fixes from upstream: survive an F1 restart, whether
+    // set outside `play` or through `--set`.
+    "VICTORY_AMBIENT_SPECULAR_BOUND",
+    "VICTORY_BVH_MISS",
     // Opt-in Series S renderer 6 experiment (also accepted through `--set`).
     "VICTORY_SERIES_S_TEMPORAL",
     "VICTORY_SERIES_S_540P",
@@ -536,7 +548,7 @@ mod tests {
         let menu = parse_menu(
             "# Saved by the F1 menu\r\nVICTORY_MENU_FRAMEGEN=6\r\nVICTORY_MENU_CONSOLE=series-s\r\n\
              VICTORY_MENU_DLSS=performance\r\nVICTORY_MENU_FPS=60\r\nVICTORY_BVH_BUILDER=\r\n\
-             VICTORY_AMBIENT=0.5\r\nVICTORY_EARLY_DEPTH=\r\nnot a setting=1\r\n",
+             VICTORY_AMBIENT_SPECULAR=0.5\r\nVICTORY_EARLY_DEPTH=\r\nnot a setting=1\r\n",
         );
         let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
@@ -547,7 +559,7 @@ mod tests {
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
-        assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
+        assert_eq!((get("VICTORY_AMBIENT_SPECULAR"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
         assert_eq!(get("VICTORY_BVH_BUILDER"), None);
         assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("6"));
     }
@@ -556,14 +568,14 @@ mod tests {
     fn options_and_set_are_applied() {
         let mut o = options();
         (o.res, o.dlss, o.framegen, o.fps) = ("1080to1440".to_owned(), "off".to_owned(), Some(4), 30);
-        o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned()];
+        o.more = vec!["VICTORY_AMBIENT_SPECULAR=0".to_owned(), "VICTORY_NEW = 2".to_owned()];
         let (s, _) = settings(&o, &[], Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_RENDER_1080P"), get("VICTORY_NATIVE_1440P")), (Some("1"), None));
         // no DLSS, so no frame generation either
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
-        assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+        assert_eq!((get("VICTORY_AMBIENT_SPECULAR"), get("VICTORY_NEW")), (Some("0"), Some("2")));
     }
 
     #[test]

@@ -24,9 +24,28 @@ for NVIDIA cards. This snapshot adds:
 - **A host-side texture cache** you can record and then read back.
 - **Opt-in 4 GB experiments**, all off by default.
 - **A/B scripts** that measure one setting at a time.
+- **A working GTX/Turing-compatible indoor light engine** for cards without
+  usable ray tracing: interiors are lit at a fixed `0.6` diffuse level when
+  the title's BVH builder is off or unavailable.
 
-The default behaviour is still the upstream fork's behaviour. The new
-experiments are switches, not new defaults.
+Most new experiments are switches, not new defaults. The one intentional
+runtime default is the diffuse light fallback when ray tracing is off.
+
+---
+
+## Indoor light without ray tracing
+
+This fork has a functioning indoor light engine for GTX/Turing-class NVIDIA
+cards, including the Quadro T1000 4 GiB used for the local visual check
+(compute 7.5, no Tensor Cores, no DXR/BVH builder). When `VICTORY_BVH_BUILDER`
+is off or unavailable, the runtime writes a fixed `0.6` diffuse ambient fill
+immediately after the title's diffuse-light resolve. Reflections still use the
+frame-based estimate through `VICTORY_AMBIENT_SPECULAR` (default `1`).
+
+The `0.6` level came from a visual test with
+`--set VICTORY_AMBIENT=constant:0.6` at 720p renderer 6 on the T1000. The
+prison interiors were clearly visible and that look was approved. It is a
+picture-correctness fallback, not a frame-time result.
 
 ---
 
@@ -162,8 +181,15 @@ The default disk cap is 512 MiB and the default in-process RAM cap is 32 MiB.
 | `VICTORY_TEXTURE_CACHE_MODE` | `off` | `off`, `record` or `read` the host texture cache. |
 | `VICTORY_TEXTURE_DROP_MIPS` | `0` | Drops large texture levels to save memory. No local FPS win; colour flash seen. Leave off. |
 | `VICTORY_NAN_SCRUB` | `0` | Scrubs bad shader numbers. Caused a black/dark cutscene locally. Leave off. |
+| `VICTORY_BVH_BUILDER` | Off | The runtime uses fixed 0.6 diffuse ambient lighting whenever the ray-tracing builder is off or unavailable. |
+| `VICTORY_AMBIENT_SPECULAR_BOUND` | `0` | Opt-in: reflections whose miss program has no depth take the light around instead of the sky. Picture cleanup, not a speed fix. |
+| `VICTORY_BVH_MISS` | `0` | Opt-in: rays miss every node while the builder is off, fixing purple vegetation. Can make dim rooms darker; default off here. |
 | `VICTORY_LEVELS_ON_DEMAND` | `0` | Uploads texture levels as needed. Not adopted. |
 | `VICTORY_TARGET_RESERVE_PEAK` | `0` | Reserve render-target headroom. Promising single run; experimental. |
+| `VICTORY_SLOT_EVICT` | `0` | Let idle texture copies go while descriptor slots still show them. Experimental; opt-in. |
+| `VICTORY_SLOT_EVICT_PERCENT` | `85` | High VRAM line that starts slot eviction. |
+| `VICTORY_SLOT_EVICT_LOW_PERCENT` | high - 10 | Lower VRAM line that stops slot eviction. |
+| `VICTORY_SLOT_EVICT_MB` | `256` | Most idle texture data a sweep may free. |
 | `VICTORY_DYNAMIC_WAIT` | `0` | Retry descriptor allocation. Slower locally. Leave off. |
 | `VICTORY_SKIP_PIPELINES` | empty | Skip work by shader hash. Diagnostics only. |
 | `VICTORY_INDIRECT_WINDOW` | `1` | Known-good value. Do not set to `0`; it went black locally. |

@@ -1242,7 +1242,7 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    prelude: Mutex<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1300,6 +1300,15 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+static IDLE_PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+
+fn max_idle_preludes() -> Option<usize> {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_MAX_PRELUDES").ok()?.trim().parse().ok()
+    })
+}
 
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
@@ -4281,10 +4290,11 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let prelude = OnceLock::new();
-            if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
-            }
+            let prelude = Mutex::new(if !lazy_prelude() && max_idle_preludes().is_none() {
+                self.make_prelude()
+            } else {
+                None
+            });
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
@@ -6629,6 +6639,15 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        // The completed submission no longer references this allocator.
+        if let Some(limit) = max_idle_preludes()
+            && let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let mut idle = IDLE_PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < limit {
+                idle.push(prelude);
+            }
+        }
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -7106,11 +7125,16 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
+        let mut prelude = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+        if prelude.is_none() {
+            if max_idle_preludes().is_some() {
+                *prelude = IDLE_PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            }
+            if prelude.is_none() {
+                *prelude = host().and_then(|h| h.make_prelude());
+            }
+        }
+        let Some((allocator, list)) = prelude.as_ref() else {
             fail(format_args!("no host list for a state prelude"));
         };
         // SAFETY: the prelude is not executing (every submission is waited
