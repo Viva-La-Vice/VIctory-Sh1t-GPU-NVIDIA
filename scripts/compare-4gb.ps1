@@ -11,7 +11,7 @@ param(
     [ValidateSet('off', 'record', 'read')][string]$TextureCacheMode = 'off',
     [string]$SettingsFile = "$env:USERPROFILE\AppData\Local\victory\victory-settings.txt",
     [ValidateSet('Both', 'Baseline', 'Candidate')][string]$Variant = 'Both',
-    [ValidateSet('OnDemand', 'HalfResolution', 'DropMips', 'RayTracingWork', 'TextureWait', 'TargetReserve', 'DynamicWait', 'SlotEvict', 'WindowsDefault', 'WindowGridOnly', 'WindowTailsOnly', 'SmallWindows', 'IdlePools', 'LegacyWindowLookup', 'NativeOcclusion')][string[]]$Candidate = 'OnDemand',
+    [ValidateSet('OnDemand', 'HalfResolution', 'DropMips', 'RayTracingWork', 'TextureWait', 'TargetReserve', 'DynamicWait', 'SlotEvict', 'NeoAdmission', 'WindowsDefault', 'WindowGridOnly', 'WindowTailsOnly', 'SmallWindows', 'IdlePools', 'LegacyWindowLookup', 'NativeOcclusion')][string[]]$Candidate = 'OnDemand',
     [ValidateSet('VisibleSeconds', 'HeavyDraws')][string]$SceneAnchor = 'VisibleSeconds',
     [ValidateRange(1, 900)][int]$VisibleStartSeconds = 90,
     [switch]$QueryAudit,
@@ -92,10 +92,12 @@ foreach ($name in $variants) {
     $slotEvict = [int]($name -eq 'SlotEvict')
     $dropMips = 2 * [int]($name -eq 'DropMips')
     $nativeOcclusion = [int]($name -eq 'NativeOcclusion')
+    $neoAdmission = [int]($name -eq 'NeoAdmission')
     $settings = @(
         '--set', ('VICTORY_QUERY_AUDIT=' + [int]$QueryAudit.IsPresent),
         '--set', ('VICTORY_MEMORY_AUDIT=' + [int]$MemoryAudit.IsPresent),
         '--set', ('VICTORY_NATIVE_OCCLUSION=' + $nativeOcclusion),
+        '--set', ('VICTORY_NEO_TEXTURE_ADMISSION=' + $neoAdmission),
         '--set', ('VICTORY_D3D12_DEBUG=' + [int]$D3D12Debug.IsPresent),
         '--set', "VICTORY_TEXTURE_DROP_MIPS=$dropMips",
         '--set', "VICTORY_LEVELS_ON_DEMAND=$levels",

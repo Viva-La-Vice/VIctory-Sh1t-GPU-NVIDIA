@@ -128,6 +128,7 @@ indirect defaults stay unchanged.
 | File | Role |
 | --- | --- |
 | `scripts\compare-4gb.ps1` | one-switch A/B harness |
+| `scripts\parse-ab-receipt.ps1` | windowed frame-time and counter summary for one receipt |
 | `scripts\rt_off_hashes.txt` | ray/resolve skip hashes |
 | `scripts\rt_work_off_hashes.txt` | ray-work skip hashes |
 | `docs\dlss.md` | renderer 6, preload and port measurement notes |
@@ -289,7 +290,7 @@ default.
 | `VICTORY_LEVELS_ON_DEMAND` | `0` | Mip levels uploaded as needed; not adopted |
 | `VICTORY_SKIP_PIPELINES` | empty | Diagnostics-only skip by 16-digit shader hash; local A/B inconclusive |
 | `VICTORY_TARGET_RESERVE_PEAK` | `0` | Reserve headroom at peak render-target allocation; current isolated T1000 A/B had corrupted textures, so it stays off |
-| `VICTORY_NEO_TEXTURE_ADMISSION` | `0` | Opt-in Neo first-upload admission guard; keeps first-time/unknown-size uploads from pushing over the DXGI budget |
+| `VICTORY_NEO_TEXTURE_ADMISSION` | `0` | Opt-in Neo first-upload admission guard; keeps first-time/unknown-size uploads from pushing over the DXGI budget. Measured once on the T1000: no win (queue stayed ~2.2 GB over its line), so it stays off |
 | `VICTORY_SLOT_EVICT` | `0` | Free idle host texture copies that descriptor slots still show; opt-in |
 | `VICTORY_SLOT_EVICT_PERCENT` | `85` | High percent of the adapter's runtime VRAM budget that starts eviction |
 | `VICTORY_SLOT_EVICT_LOW_PERCENT` | high - 10 | Lower percent that stops eviction; hysteresis avoids reupload churn |
@@ -538,6 +539,7 @@ Candidates:
 | `TextureWait` | disable `VICTORY_TEXTURE_NO_WAIT` |
 | `TargetReserve` | `VICTORY_TARGET_RESERVE_PEAK=1` |
 | `DynamicWait` | `VICTORY_DYNAMIC_WAIT=1` |
+| `NeoAdmission` | `VICTORY_NEO_TEXTURE_ADMISSION=1` |
 
 The harness:
 
@@ -550,6 +552,16 @@ The harness:
 - saves command lines, stdout, stderr and logs under `target\4gb-ab`;
 - prints bounded query counters with `-QueryAudit` and memory/admission counters
   with `-MemoryAudit`.
+
+`scripts\parse-ab-receipt.ps1` summarises one receipt on the same
+visible-window filter (500+ draws) and adds median, p95, p99, max, the
+final-eight median, device-removal/texture-warning counts and the last audit
+lines. Pass `-AfterSeconds 90 -BeforeSeconds 150` to match a
+`-VisibleStartSeconds 90 -Seconds 60` run:
+
+```powershell
+.\scripts\parse-ab-receipt.ps1 -Log target\4gb-ab\<run>\Baseline.log -AfterSeconds 90 -BeforeSeconds 150
+```
 
 Run one candidate at a time. Keep the same save and camera path.
 
