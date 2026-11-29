@@ -135,7 +135,10 @@ foreach ($name in $variants) {
     }
     if ($CaptureDir) {
         $frames = Join-Path $CaptureDir $name
-        $frames = (New-Item -ItemType Directory -Path $frames -Force).FullName
+        if (-not (Test-Path -LiteralPath $frames -PathType Container)) {
+            New-Item -ItemType Directory -Path $frames -Force | Out-Null
+        }
+        $frames = (Get-Item -LiteralPath $frames).FullName
         $settings += @('--set', ('"VICTORY_CAPTURE=' + $frames + '"'), '--set', 'VICTORY_CAPTURE_WORLD=1')
     }
     $arguments = ($base + $settings) -join ' '
