@@ -123,6 +123,17 @@ indirect defaults stay unchanged.
 | `crates\victory-gpu\src\draw.rs`, `shadow.rs` | draw and shadow-path adjustments |
 | `crates\victory-shader\src\emit\lower.rs` | NaN scrub in shader emission |
 
+### Build and title locations
+
+| Item | Path |
+| --- | --- |
+| Title executable (Series X GDK build) | `C:\Users\administrator\Downloads\Free-Test-Dev-XBOX-Build-NOV\game_scarlett_master.exe` |
+| VIctory release binary | `<repo>\target\release\victory.exe` |
+| VIctory diagnostics binary | `<repo>\target\diag\victory.exe` |
+| Copied-save lanes | `C:\Users\administrator\AppData\Local\victory-*-ab-*` |
+| A/B receipts | `<repo>\target\4gb-ab\<timestamp>-<pid>\` |
+| Default data/cache/settings | `C:\Users\administrator\AppData\Local\victory\{data,cache,victory-settings.txt}` |
+
 ### Scripts and docs
 
 | File | Role |
