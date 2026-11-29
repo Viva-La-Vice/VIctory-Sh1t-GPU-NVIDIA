@@ -133,6 +133,7 @@ indirect defaults stay unchanged.
 | Copied-save lanes | `C:\Users\administrator\AppData\Local\victory-*-ab-*` |
 | A/B receipts | `<repo>\target\4gb-ab\<timestamp>-<pid>\` |
 | Default data/cache/settings | `C:\Users\administrator\AppData\Local\victory\{data,cache,victory-settings.txt}` |
+| Settings file (default) | `C:\Users\administrator\AppData\Local\victory\victory-settings.txt` |
 
 ### Scripts and docs
 
