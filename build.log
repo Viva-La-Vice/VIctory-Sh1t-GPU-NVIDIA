@@ -1,0 +1,231 @@
+﻿cargo :    Compiling victory-gpu v0.1.0 (E:\properly organised\current_local_combo_build\crates\victory-gpu)
+At line:4 char:55
++ ... local_combo_build"; cargo build --release -p victory-gpu 2>&1 | Out-F ...
++                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling vi...es\victory-gpu):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+warning: unused import: `PAIR_MEETINGS`
+ --> crates\victory-shader\src\emit\lower\analysis.rs:7:28
+  |
+7 |     MASK_ELSEWHERE, NEEDS, PAIR_MEETINGS, Why, has_memory_or_export_side_effect,
+  |                            ^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `analysis::lane_regions`
+   --> crates\victory-shader\src\emit\lower.rs:669:25
+    |
+669 | pub(in crate::emit) use analysis::lane_regions;
+    |                         ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `victory-shader` (lib) generated 2 warnings (run `cargo fix --lib -p victory-shader` to apply 2 suggestions)
+warning: unused import: `AtomicBool`
+  --> crates\victory-gpu\src\shader_cache.rs:13:25
+   |
+13 | use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+   |                         ^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `walks`
+    --> crates\victory-gpu\src\draw.rs:2518:9
+     |
+2518 |         walks: Option<()>,
+     |         ^^^^^ help: if this is intentional, prefix it with an underscore: `_walks`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+    --> crates\victory-gpu\src\draw.rs:3100:29
+     |
+3100 | ...                   unsafe {
+     |                       ^^^^^^ unnecessary `unsafe` block
+     |
+     = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+    --> crates\victory-gpu\src\draw.rs:3219:21
+     |
+3219 |                     unsafe {
+     |                     ^^^^^^ unnecessary `unsafe` block
+
+warning: unreachable pattern
+  --> crates\victory-gpu\src\host\font.rs:55:9
+   |
+48 |         b'%' => [0b11000, 0b11001, 0b00010, 0b00100, 0b01000, 0b10011, 0b00011],
+   |         ---- matches all the relevant values
+...
+55 |         b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+   |         ^^^^ no value can reach this
+   |
+   = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `shadow`
+   --> crates\victory-gpu\src\host\image\submit.rs:596:17
+    |
+596 |     for (copy, (shadow, runs)) in plan.iter().enumerate() {
+    |                 ^^^^^^ help: if this is intentional, prefix it with an underscore: `_shadow`
+
+warning: unused variable: `last_frame`
+    --> crates\victory-gpu\src\resource.rs:3049:10
+     |
+3049 |     for (last_frame, size, at, serial) in evictable {
+     |          ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_last_frame`
+
+warning: unused variable: `busy`
+    --> crates\victory-gpu\src\resource.rs:3956:21
+     |
+3956 |         let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
+     |                     ^^^^ help: if this is intentional, prefix it with an underscore: `_busy`
+
+warning: unused variable: `adapter`
+    --> crates\victory-gpu\src\streamline.rs:1328:10
+     |
+1328 |     let (adapter, _) = game_adapter()?;
+     |          ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_adapter`
+
+warning: methods `mirror_for_pass` and `structure_at` are never used
+    --> crates\victory-gpu\src\descriptor\host.rs:4867:19
+     |
+3489 | impl HostHeap {
+     | ------------- methods in this implementation
+...
+4867 |     pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
+     |                   ^^^^^^^^^^^^^^^
+...
+5365 |     pub(crate) fn structure_at(&self, index: u32, va: u64) {
+     |                   ^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `with_copy_queue_sync` is never used
+   --> crates\victory-gpu\src\host.rs:466:15
+    |
+466 | pub(crate) fn with_copy_queue_sync(
+    |               ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `take_spare_wb` is never used
+    --> crates\victory-gpu\src\host.rs:3567:4
+     |
+3567 | fn take_spare_wb<T>(spare: &mut Spare<T>, size: u64, wb: bool, is_wb: impl Fn(&T) -> bool) -> Option<T> {
+     |    ^^^^^^^^^^^^^
+
+warning: method `fetch_buffer` is never used
+     --> crates\victory-gpu\src\host.rs:18125:8
+      |
+17979 | impl Host {
+      | --------- method in this implementation
+...
+18125 |     fn fetch_buffer(&self, total: u64) -> Option<(ID3D12Resource, usize, u64)> {
+      |        ^^^^^^^^^^^^
+
+warning: function `rays_said` is never used
+   --> crates\victory-gpu\src\host\stage_times.rs:421:4
+    |
+421 | fn rays_said(_asked: bool, _hw: Option<()>) -> Option<&'static str> { None } // RT removed
+    |    ^^^^^^^^^
+
+warning: variant `Card` is never constructed
+  --> crates\victory-gpu\src\host\recycle.rs:47:5
+   |
+41 | pub(crate) enum Kind {
+   |                 ---- variant in this enum
+...
+47 |     Card = 2,
+   |     ^^^^
+   |
+   = note: `Kind` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: function `stamp_here_keyed` is never used
+   --> crates\victory-gpu\src\host\call_stamps.rs:498:15
+    |
+498 | pub(crate) fn stamp_here_keyed(list: &HostList, kind: usize, key: u64) -> Option<CallStamp> {
+    |               ^^^^^^^^^^^^^^^^
+
+warning: function `aliased_section_pages` is never used
+   --> crates\victory-gpu\src\inplace.rs:530:15
+    |
+530 | pub(crate) fn aliased_section_pages(start: usize, len: usize) -> Option<(usize, u64, Vec<u32>)> {
+    |               ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `builder_allowed` is never used
+   --> crates\victory-gpu\src\pipeline.rs:662:15
+    |
+662 | pub(crate) fn builder_allowed() -> bool {
+    |               ^^^^^^^^^^^^^^^
+
+warning: constant `MAX_LOOSE_PART` is never used
+    --> crates\victory-gpu\src\pipeline.rs:1136:7
+     |
+1136 | const MAX_LOOSE_PART: usize = 16 << 20;
+     |       ^^^^^^^^^^^^^^
+
+warning: function `fspx_container` is never used
+    --> crates\victory-gpu\src\pipeline.rs:1141:4
+     |
+1141 | fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
+     |    ^^^^^^^^^^^^^^
+
+warning: function `loose_compute` is never used
+    --> crates\victory-gpu\src\pipeline.rs:1180:11
+     |
+1180 | unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
+     |           ^^^^^^^^^^^^^
+
+warning: function `create_loose_compute` is never used
+    --> crates\victory-gpu\src\pipeline.rs:1193:31
+     |
+1193 | pub(crate) extern "system" fn create_loose_compute(
+     |                               ^^^^^^^^^^^^^^^^^^^^
+
+warning: method `pop` is never used
+    --> crates\victory-gpu\src\pipeline\make.rs:1672:8
+     |
+1602 | impl Queue {
+     | ---------- method in this implementation
+...
+1672 |     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+     |        ^^^
+
+warning: function `sizes` is never used
+  --> crates\victory-gpu\src\fetchmem.rs:36:15
+   |
+36 | pub(crate) fn sizes(total: u64, tight: bool) -> Vec<u64> {
+   |               ^^^^^
+
+warning: function `buffer` is never used
+  --> crates\victory-gpu\src\fetchmem.rs:54:15
+   |
+54 | pub(crate) fn buffer<T>(
+   |               ^^^^^^
+
+warning: function `structure_extent_holding` is never used
+    --> crates\victory-gpu\src\memory.rs:2442:15
+     |
+2442 | pub(crate) fn structure_extent_holding(at: u64) -> Option<(u64, u64)> {
+     |               ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `card_pages` is never used
+    --> crates\victory-gpu\src\memory.rs:2926:15
+     |
+2926 | pub(crate) fn card_pages(start: u64, len: u64, most: usize) -> Vec<Option<(Arc<Shadow>, u64)>> {
+     |               ^^^^^^^^^^
+
+warning: function `wide_chunk` is never used
+    --> crates\victory-gpu\src\shadow.rs:3221:15
+     |
+3221 | pub(crate) fn wide_chunk() -> usize {
+     |               ^^^^^^^^^^
+
+warning: method `image_untaken` is never used
+    --> crates\victory-gpu\src\shadow.rs:8318:19
+     |
+8205 | impl Shadow {
+     | ----------- method in this implementation
+...
+8318 |     pub(crate) fn image_untaken(&self, runs: &[ImageRun]) {
+     |                   ^^^^^^^^^^^^^
+
+warning: `victory-gpu` (lib) generated 29 warnings (run `cargo fix --lib -p victory-gpu` to apply 6 suggestions)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 06s
