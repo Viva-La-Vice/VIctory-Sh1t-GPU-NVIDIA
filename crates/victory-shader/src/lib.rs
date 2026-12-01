@@ -24,7 +24,7 @@ pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
     HwStage, LooseMetadata, NativeProgram, ResourceType, RootParam, RootType, UsedResource,
-    loose_compute, loose_metadata, native_programs, pieces,
+    loose_compute, loose_metadata, native_programs, has_mesh_shader, pieces,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

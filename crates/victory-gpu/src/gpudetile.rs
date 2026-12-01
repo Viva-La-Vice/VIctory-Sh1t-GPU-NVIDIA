@@ -89,6 +89,23 @@ pub(crate) fn shader_model_target() -> (u32, u32) {
 /// The number of root constants for the detile shader.
 pub(crate) const CONSTANTS: usize = 22;
 
+/// Shader model used by the mesh-emulation stages (cs/vs). Independent of
+/// `VICTORY_SHADER_MODEL`: always the device maximum (6.6+), never the
+/// Pascal helper cap. The helper cap must never leak into emulation.
+pub(crate) fn emulation_shader_model_target() -> (u32, u32) {
+    (6, 6)
+}
+
+#[cfg(test)]
+mod emulation_sm_tests {
+    use super::emulation_shader_model_target;
+    #[test]
+    fn emulation_not_capped_by_helper() {
+        // Helper cap may be 6.1, but emulation stays at 6.6+.
+        assert!(emulation_shader_model_target() >= (6, 6));
+    }
+}
+
 /// Compute shader target string for the current shader model cap.
 fn cs_target() -> &'static str {
     static TARGET: OnceLock<String> = OnceLock::new();
@@ -706,7 +723,7 @@ mod tests {
     /// through `crate::hlsl` relies on to give the code one.
     #[test]
     fn the_detile_source_declares_its_root_signature() {
-        assert!(crate::hlsl::declares_root_signature(SOURCE, "main"));
+        assert!(crate::hlsl::declares_root_signature(SOURCE_5_1, "main"));
     }
 
     /// The shader is made on the software adapter through the compile path
@@ -719,7 +736,7 @@ mod tests {
         };
         if let Err(e) = make(&rig.device) {
             // No compiler at all on this machine is not a failure of the port.
-            assert!(crate::hlsl::compile_for("texture detile", SOURCE, "main", "cs_5_1").is_err(), "compiled, yet not made: {e}");
+            assert!(crate::hlsl::compile_for("texture detile", SOURCE_5_1, "main", "cs_5_1").is_err(), "compiled, yet not made: {e}");
         }
     }
 

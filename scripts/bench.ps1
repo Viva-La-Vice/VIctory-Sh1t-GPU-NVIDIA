@@ -66,9 +66,9 @@ or pass -Build.
 .\scripts\bench.ps1 -Seed <the seed run's folder>\data -Label baseline
 
 .EXAMPLE
-# The 0.5 baseline: ray tracing on and off, DLSS off and Quality (3 runs each).
-.\scripts\bench.ps1 -Label rt1-dlssoff -RayTracing on -Dlss off -Seconds 360 -CaptureEvery 0
-.\scripts\bench.ps1 -Label rt0-dlssq -RayTracing off -Dlss quality -Seconds 360 -CaptureEvery 0
+# The low-spec baseline: DLSS off and Quality.
+.\scripts\bench.ps1 -Label lowspec-dlssoff -Dlss off -Seconds 360 -CaptureEvery 0
+.\scripts\bench.ps1 -Label lowspec-dlssq -Dlss quality -Seconds 360 -CaptureEvery 0
 
 .EXAMPLE
 # Summarise an earlier run again, over another window.
@@ -84,9 +84,6 @@ param(
     # ';' always separates.
     # They go to `victory play --set`, after the options below (they win).
     [object]$Switches = @{},
-    # The title's own ray tracing (VICTORY_BVH_BUILDER=1/0); default: as
-    # `play` has it (on).
-    [ValidateSet('default', 'on', 'off')][string]$RayTracing = 'default',
     # DLSS in place of the title's upscaling (`play --dlss`); off or quality
     # for the baseline. Needs NVIDIA's files (`victory get-dlss`) unless off.
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
@@ -204,7 +201,7 @@ function Show-Compare([string[]]$dirs) {
     ('|' + ('---|' * ($metrics.Count + 11)))
     foreach ($r in $runs) {
         $cells = ($metrics | ForEach-Object { Format-Number $r.median.($_.key) }) -join ' | '
-        $setup = if ($r.config) { 'RT ' + $r.config.ray_tracing + ', DLSS ' + $r.config.dlss + ', FG ' + $r.config.frame_generation } else { '-' }
+        $setup = if ($r.config) { 'DLSS ' + $r.config.dlss + ', FG ' + $r.config.frame_generation } else { '-' }
         ('| ' + $r.label + ' | ' + $setup + ' | ' + $r.lines + ' | ' + $cells + ' | ' + (Format-Number $r.p99_ms) + ' | ' +
             (Format-Number $r.low1_fps) + ' | ' + (Format-Number $r.low01_fps) + ' | ' + (Format-Number $r.load.gpu_pct) + ' | ' +
             (Format-Number $r.load.vram_mb) + ' (' + (Format-Number $r.load.vram_peak_mb) + ') | ' +
@@ -446,7 +443,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $md.Add('- switches: ' + $switchText)
     if ($facts.config) {
         $c = $facts.config
-        $md.Add('- setup: ray tracing ' + $c.ray_tracing + ', DLSS ' + $c.dlss + ', frame generation ' + $c.frame_generation +
+        $md.Add('- setup: DLSS ' + $c.dlss + ', frame generation ' + $c.frame_generation +
             ', pipeline book ' + $c.pipeline_book + '; fps and frame times are frames the title renders (not generated ones)')
     }
     $md.Add('- world after ' + $summary.world_after_s + ' s; window ' + $summary.window + ': ' + $window.Count + ' frame lines')
@@ -577,7 +574,6 @@ $playSet = [ordered]@{
     VICTORY_CAPTURE       = $frames
     VICTORY_PIPELINE_BOOK = $(if ($PipelineBook -eq 'on') { '1' } else { '0' })
 }
-if ($RayTracing -ne 'default') { $playSet['VICTORY_BVH_BUILDER'] = $(if ($RayTracing -eq 'on') { '1' } else { '0' }) }
 if ($FrameGen -eq 'off') {
     # (Over what the F1 menu's file may hold; the file itself is checked below.)
     $playSet['VICTORY_FRAMEGEN'] = '0'
@@ -602,7 +598,6 @@ if ($FrameGen -eq 'off') { $playArgs += '--no-framegen-ready' }
 elseif ($FrameGen -ne 'ready') { $playArgs += @('--framegen', $FrameGen) }
 foreach ($k in $playSet.Keys) { $playArgs += @('--set', "`"$k=$($playSet[$k])`"") }
 $config = [ordered]@{
-    ray_tracing      = $(if ($RayTracing -eq 'default') { 'default (on)' } else { $RayTracing })
     dlss             = $Dlss
     frame_generation = $FrameGen
     pipeline_book    = $PipelineBook
@@ -949,10 +944,6 @@ try {
 } catch { Write-Warning "play's log header: $_" }
 if ($effective.Count -eq 0) {
     $menuNotes.Add("play's switches could not be read from its log header")
-} else {
-    $bvh = $effective['VICTORY_BVH_BUILDER']
-    if ($RayTracing -eq 'on' -and $bvh -ne '1') { $menuNotes.Add("ray tracing was asked on but play's VICTORY_BVH_BUILDER is '$bvh'") }
-    if ($RayTracing -eq 'off' -and $bvh -eq '1') { $menuNotes.Add("ray tracing was asked off but play's VICTORY_BVH_BUILDER is 1") }
 }
 $cards = @(Get-CimInstance Win32_VideoController)
 # `-dirty`: the build may hold changes that are not in the commit. No git (or

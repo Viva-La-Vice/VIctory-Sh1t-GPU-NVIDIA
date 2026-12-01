@@ -1,5 +1,9 @@
 # Ray tracing in this fork: what the title does and what has been built
 
+> Historical memo. This low-spec port removes the ray tracing paths described
+> below. The switches here are not part of the port and are not read by this
+> build; the file is kept for the reasoning and measurements only.
+
 Status, 2026-11-25, midday: **with `VICTORY_BVH_BUILDER=1` rooms get their
 indirect light** (runs light-10, light-11, n19), for some 40 ms more of the
 card's time a frame (the dorm: 75 of 90 ms busy against 34 of 64). Off by

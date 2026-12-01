@@ -1,7 +1,6 @@
-# Low-spec VICTORY environment - Series S profile, RT/DLSS/FG off, texture eviction on
+# Low-spec VICTORY environment - Series S profile, RT removed, DLSS/FG off, texture eviction on
 # Source: E:\properly organised\current_local_combo_build\scripts\play-nvidia.ps1 with Phase 1-4b switches
 
-$env:VICTORY_RT_HW = '0'
 $env:VICTORY_DLSS = '0'
 $env:VICTORY_FRAMEGEN = '0'
 $env:VICTORY_INPLACE = '2'

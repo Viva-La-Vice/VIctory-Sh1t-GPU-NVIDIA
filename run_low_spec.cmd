@@ -1,8 +1,7 @@
 @echo off
-REM Low-spec VICTORY environment - Series S profile, RT/DLSS/FG off, texture eviction on
+REM Low-spec VICTORY environment - Series S profile, RT removed, DLSS/FG off, texture eviction on
 REM Run from repo root: E:\properly organised\current_local_combo_build
 
-set VICTORY_RT_HW=0
 set VICTORY_DLSS=0
 set VICTORY_FRAMEGEN=0
 set VICTORY_INPLACE=2

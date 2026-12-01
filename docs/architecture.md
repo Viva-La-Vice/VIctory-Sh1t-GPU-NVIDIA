@@ -168,9 +168,8 @@ total at once:
    in the library and its marks are the same as without the switch.
    `VICTORY_WARM_LEFT_OUT=1` tells a pipeline a run would leave out on
    purpose (`make::Pending::left_out`) as not made instead of compiling
-   it, and `VICTORY_WARM_NO_RT_MEMORY=1` keeps a warm's processes from
-   making the ray tracing structures' memory (about 1.6 GB of commit
-   each) that they never use.
+   it. The low-spec port has no ray tracing structures, so a warm makes
+   no memory for them and needs no switch to skip it.
 
 Offline and run time share the code that decides what is stored: a
 translation goes through `shader_cache::looked_up`, the function behind

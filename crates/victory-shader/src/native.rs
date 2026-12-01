@@ -528,6 +528,13 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     Ok(out)
 }
 
+/// Returns true if the container has a mesh shader (HwStage::Ms).
+pub fn has_mesh_shader(part: &[u8]) -> bool {
+    native_programs(part).map_or(false, |progs| {
+        progs.iter().any(|p| p.stage == HwStage::Ms)
+    })
+}
+
 /// The native blobs of a part whose `XDAT` index is at [`XDAT_OFFSET`], in
 /// index order, as `(kind, bytes)`; entries of other kinds are skipped. Lazy,
 /// so a bad entry is met where [`native_programs`] meets it: after the

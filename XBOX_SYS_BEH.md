@@ -15,3 +15,9 @@ Confirmed: Xbox Series X|S ray tracing (DXR) system APIs removed from compatibil
 - RT-related VICTORY_* switches now no-op (VICTORY_RT_HW, VICTORY_RT_NATIVE, VICTORY_BVH_BUILDER, VICTORY_RT_HW_PLACES, VICTORY_RT_HW_MASK)
 - Layer now targets non-RT rendering only (Series S renderer 6 baseline)
 - This aligns with low-spec/GTX hardware support goal (no RTX cores required)
+
+## 2026-12-01 - No external switch for the removed system paths
+Confirmed by source inspection: the launcher and low-spec profiles no longer
+pass ray-tracing switch names to `victory play`, and the benchmark helper no
+longer records one. The removed system interfaces therefore cannot be selected
+from a start's settings. Confirmed only at the source level; no run was made.

@@ -1,7 +1,6 @@
 @echo off
 REM Low-spec VICTORY environment with VRAM ledger
 
-set VICTORY_RT_HW=0
 set VICTORY_DLSS=0
 set VICTORY_FRAMEGEN=0
 set VICTORY_INPLACE=2

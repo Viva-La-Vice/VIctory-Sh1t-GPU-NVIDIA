@@ -7,6 +7,23 @@
 
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static MESH_FALLBACK_SELECTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn mesh_fallback_selected() -> bool {
+    MESH_FALLBACK_SELECTED.load(Ordering::Relaxed)
+}
+
+/// Pure decision used by the capability gate and by tests.
+pub(crate) fn mesh_fallback_decision(
+    switch_on: bool,
+    mesh_tier_not_supported: bool,
+    sm_major: u32,
+    sm_minor: u32,
+) -> bool {
+    switch_on && mesh_tier_not_supported && (sm_major, sm_minor) >= (6, 6)
+}
 
 use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, USER_VIEW_BIAS, UserData};
 use victory_shader::RootType;
@@ -737,6 +754,18 @@ impl Stage {
     }
 }
 
+pub(crate) struct EmulatedMeshPipeline {
+    pub(crate) cs_stage: Stage,
+    pub(crate) cs_pso: ID3D12PipelineState,
+    pub(crate) cs_root: ID3D12RootSignature,
+    pub(crate) cs_ctrl_param: u32,
+    pub(crate) cs_out_uav_param: u32,
+    pub(crate) cs_meta_uav_param: u32,
+    pub(crate) vs_srv_param: u32,
+    pub(crate) max_primitives: u32,
+    pub(crate) group_stride_bytes: u32,
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -746,6 +775,8 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Present when `mesh` is lowered to compute + pass-through VS (`MeshShaderTier == 0`).
+    pub(crate) mesh_emu: Option<EmulatedMeshPipeline>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -890,7 +921,19 @@ impl HostPipeline {
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+            let candidate = crate::asked_for!("VICTORY_MESH_FALLBACK")
+                && host()?.mesh_fallback_candidate();
+            if candidate {
+                MESH_FALLBACK_SELECTED.store(true, Ordering::Relaxed);
+                tracing::info!("mesh shader fallback: capability gate selected emulation (not yet implemented)");
+            } else {
+                if crate::asked_for!("VICTORY_MESH_FALLBACK") {
+                    tracing::warn!("mesh shader fallback enabled but not yet implemented; refusing");
+                }
+                return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+            }
+            // Emulation not implemented yet: keep refusing until Step C.
+            return refuse("mesh emulation selected but not implemented", shaders);
         }
         for (s, _) in &stages {
             s.translated()?;
@@ -1134,7 +1177,7 @@ impl HostPipeline {
                 mesh: false,
                 pso,
                 root,
-                stages: bound,
+                stages: bound,`n                mesh_emu: None,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -1222,7 +1265,7 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 root,
-                stages: bound,
+                stages: bound,`n                mesh_emu: None,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -1344,7 +1387,7 @@ impl HostPipeline {
             mesh: false,
             pso,
             root,
-            stages: bound,
+            stages: bound,`n                mesh_emu: None,
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
@@ -3645,5 +3688,27 @@ mod tests {
             LAYOUTS,
             "warm cache must hold exactly {LAYOUTS} unique layouts across {PSOS} PSOs"
         );
+    }
+}
+
+#[cfg(test)]
+mod mesh_fallback_tests {
+    use super::mesh_fallback_decision;
+    #[test]
+    fn turing_no_fallback() {
+        // Turing has mesh shaders: tier supported -> not a candidate.
+        assert!(!mesh_fallback_decision(true, false, 6, 8));
+    }
+    #[test]
+    fn pascal_sm68_candidate() {
+        assert!(mesh_fallback_decision(true, true, 6, 8));
+    }
+    #[test]
+    fn pascal_sm61_refused() {
+        assert!(!mesh_fallback_decision(true, true, 6, 1));
+    }
+    #[test]
+    fn switch_off() {
+        assert!(!mesh_fallback_decision(false, true, 6, 8));
     }
 }

@@ -8,5 +8,5 @@ Quick reference of game findings.
 - RT removed: all DXR/RayQuery/BVH/acceleration-structure code stripped from victory-gpu.
 - alias_rt physical-page aliasing removed.
 - XboxBvhBuilder.dll interposer (bvh_builder) disabled.
-- VICTORY_RT_* switches now no-op.
+- RT switches removed from launch profiles and no longer offered by the launcher; ignored if set.
 - Target: non-RT rendering on GTX/low-spec hardware.

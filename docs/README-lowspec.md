@@ -33,7 +33,10 @@ Target: GTX 1060 6 GB / T1000 4 GB, 720p internal / 1080p output, 30 fps
 | `VICTORY_RES` | `720` | 720p internal (with `--res 720to1080` → 1080p output) |
 | `VICTORY_DLSS` | `0` | Disable DLSS (no Tensor cores on Pascal) |
 | `VICTORY_FRAMEGEN` | `0` | Disable frame generation |
-| `VICTORY_RAYTRACING` | `0` | Disable ray tracing |
+
+Ray tracing is not in this build. The DXR, RayQuery, BVH and
+acceleration-structure paths were removed; `VICTORY_RT_*` and
+`VICTORY_RAYTRACING` need not be set.
 
 ## Texture streaming (tuned for 4–6 GB VRAM)
 

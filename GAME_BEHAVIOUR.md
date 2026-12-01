@@ -19,3 +19,12 @@ Confirmed: Removed all RT/DXR/ray tracing code paths from victory-gpu crate:
 - All RT switches (VICTORY_RT_*, VICTORY_BVH_BUILDER, VICTORY_RT_NATIVE, VICTORY_RT_HW) now no-op
 - Build passes: `cargo check -p victory-gpu` and `cargo check -p victory-hle` succeed
 - Workspace tests compile (pre-existing BC7 test failures in victory-formats unrelated)
+
+## 2026-12-01 - RT switches removed from launch profiles
+Confirmed by source inspection, not by a run: the low-spec launch scripts, the
+interactive launcher, the benchmark/play helpers and the low-spec documents no
+longer set or offer `VICTORY_RT_*`, `VICTORY_BVH_BUILDER` or
+`VICTORY_RAYTRACING`. This closes the path by which a start could ask a removed
+capability to run. Translator-side `RayTracing` bookkeeping remains and is the
+next removal target. `cargo check -p victory-gpu` passed before the script and
+document edits; no title run was made this pass.

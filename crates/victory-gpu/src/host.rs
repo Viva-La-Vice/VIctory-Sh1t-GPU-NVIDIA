@@ -38,7 +38,105 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 /// ring of host descriptors is enough.
 const RTV_RING: u32 = 1024;
 
-pub(crate) struct Host {
+pub(crate) struct MeshEmuBuffers {
+    pub(crate) slots: Vec<(ID3D12Resource, u64)>,
+    pub(crate) out_buf: ID3D12Resource,
+    pub(crate) out_gpu: u64,
+    pub(crate) out_size: u64,
+    pub(crate) meta_buf: ID3D12Resource,
+    pub(crate) meta_gpu: u64,
+}
+
+pub(crate) const MESH_EMU_MAX_SLOTS: usize = 16;
+
+pub(crate) fn mesh_batch_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_MESH_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(8)
+            .clamp(1, MESH_EMU_MAX_SLOTS)
+    })
+}
+
+fn mesh_slot_bytes(slots: usize) -> u64 {
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    let set = *MB.get_or_init(|| std::env::var("VICTORY_MESH_SLOT_MB").ok()?.trim().parse::<u64>().ok());
+    match set {
+        Some(mb) => mb.clamp(8, 64) << 20,
+        None if slots <= 1 => 32 << 20,
+        None => 8 << 20,
+    }
+}
+
+pub(crate) fn mesh_emu_buffers() -> Option<MeshEmuBuffers> {
+    if !crate::asked_for!("VICTORY_MESH_FALLBACK") {
+        return None;
+    }
+    let host = crate::host::host()?;
+    if !host.mesh_fallback_candidate() {
+        return None;
+    }
+    let slot_count = mesh_batch_limit();
+    let out_size: u64 = mesh_slot_bytes(slot_count);
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let make = |bytes: u64, label: &str| -> windows::core::Result<ID3D12Resource> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut res,
+            )?;
+        }
+        let res = res.ok_or_else(windows::core::Error::empty)?;
+        Ok(res)
+    };
+    let mut slots = Vec::with_capacity(slot_count);
+    for _ in 0..slot_count {
+        match make(out_size, "mesh_emu_out") {
+            Ok(buf) => {
+                let gpu = unsafe { buf.GetGPUVirtualAddress() };
+                slots.push((buf, gpu));
+            }
+            Err(_) => {
+                if slots.is_empty() {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    let meta_buf = make(256, "mesh_emu_meta").ok()?;
+    let meta_gpu = unsafe { meta_buf.GetGPUVirtualAddress() };
+    let (out_buf, out_gpu) = (slots[0].0.clone(), slots[0].1);
+    Some(MeshEmuBuffers {
+        slots,
+        out_buf,
+        out_gpu,
+        out_size,
+        meta_buf,
+        meta_gpu,
+    })
+}
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     /// Async compute queue for detile and other compute work (`VICTORY_ASYNC_COMPUTE=1`).
@@ -7658,15 +7756,70 @@ impl Host {
                         )
                         .is_ok()
             };
+            let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            let wave_ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS1,
+                        (&raw mut o1).cast(),
+                        size_of_val(&o1) as u32,
+                    )
+                    .is_ok()
+            };
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let bary_ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS3,
+                        (&raw mut o3).cast(),
+                        size_of_val(&o3) as u32,
+                    )
+                    .is_ok()
+            };
             let mesh = ok
                 && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
                 && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
-            tracing::info!(mesh, "host mesh shader support");
+            tracing::info!(
+                mesh,
+                highest_shader_model = model.HighestShaderModel.0,
+                mesh_shader_tier = ?options.MeshShaderTier,
+                wave_min = if wave_ok { o1.WaveLaneCountMin } else { 0 },
+                wave_max = if wave_ok { o1.WaveLaneCountMax } else { 0 },
+                barycentrics = bary_ok && o3.BarycentricsSupported.as_bool(),
+                "host mesh shader support (audit)"
+            );
             mesh
         })
     }
 
-    /// Whether the host GPU supports the depth bounds test; logged once.
+    /// Whether the host lacks mesh shaders but could run the compute-based
+    /// fallback: mesh tier not supported while shader model is at least 6.6.
+    /// Used by the capability gate behind `VICTORY_MESH_FALLBACK`.
+    pub(crate) fn mesh_fallback_candidate(&self) -> bool {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        let ok = unsafe {
+            self.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS7,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+                .is_ok()
+                && self
+                    .device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_SHADER_MODEL,
+                        (&raw mut model).cast(),
+                        size_of_val(&model) as u32,
+                    )
+                    .is_ok()
+        };
+        ok && options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+            && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
+    }
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();
         *BOUNDS.get_or_init(|| {

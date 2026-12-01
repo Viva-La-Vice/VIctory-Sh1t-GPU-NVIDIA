@@ -52,8 +52,11 @@ VICTORY_SERIES_S=1
 VICTORY_RES=720
 VICTORY_DLSS=0
 VICTORY_FRAMEGEN=0
-VICTORY_RAYTRACING=0
 ```
+
+Ray tracing is not built into this port: the DXR, RayQuery, BVH and
+acceleration-structure paths were removed. `VICTORY_RT_*` and
+`VICTORY_RAYTRACING` switches are ignored.
 
 ## Quick start
 
