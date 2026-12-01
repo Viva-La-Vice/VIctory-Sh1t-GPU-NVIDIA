@@ -10,3 +10,5 @@ Quick reference of game findings.
 - XboxBvhBuilder.dll interposer (bvh_builder) disabled.
 - RT switches removed from launch profiles and no longer offered by the launcher; ignored if set.
 - Target: non-RT rendering on GTX/low-spec hardware.
+- Mesh emulation (C2c/C3): compute + pass-through draw path for MeshShaderTier==0 hosts, gated behind `VICTORY_MESH_FALLBACK`. Cache key includes `emulate_mesh()` state to prevent cross-device cache contamination.
+- TDR (E): `tdr::log()` reads TdrLevel/TdrDelay/TdrDdiDelay at device creation. Default TdrDelay (2 s) should suffice for mesh emulation dispatches; monitor on GTX hardware with `VICTORY_MESH_FALLBACK=1`.

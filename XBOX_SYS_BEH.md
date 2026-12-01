@@ -21,3 +21,15 @@ Confirmed by source inspection: the launcher and low-spec profiles no longer
 pass ray-tracing switch names to `victory play`, and the benchmark helper no
 longer records one. The removed system interfaces therefore cannot be selected
 from a start's settings. Confirmed only at the source level; no run was made.
+
+## 2026-12-01 - Windows TDR behavior for mesh emulation
+Confirmed (source inspection): `crates/victory-gpu/src/tdr.rs` reads TdrLevel,
+TdrDelay and TdrDdiDelay from the registry at host device creation and logs
+them; `tdr::log()` is called once in `host.rs` after device creation. TdrLevel
+0 (never reset) freezes the PC on a GPU hang; TdrLevel 1 blue screens; TdrLevel
+3 (default) recovers via device removal. Mesh emulation dispatches add GPU
+compute work that runs within a frame's Present boundary, so the default
+TdrDelay (2 s) should be sufficient for typical meshes. Very large dispatch
+grids could approach the limit. Suspected: GTX-class hardware running with
+`VICTORY_MESH_FALLBACK=1` should monitor TdrDelay and consider raising it if
+GPU timeouts occur during complex mesh scenes.

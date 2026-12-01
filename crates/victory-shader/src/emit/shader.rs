@@ -12,6 +12,9 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where software-emulated mesh shaders bind their control CBV (`b0`),
+/// scratch output/metadata UAVs (`u0..u1`), and pass-through VS SRV (`t0`).
+pub const MESH_EMU_SPACE: u32 = 2;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -743,6 +746,12 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Emulated mesh compute control CBV (`b0` in [`MESH_EMU_SPACE`]).
+    pub mesh_emu_cbv: Option<V>,
+    /// Emulated mesh compute scratch/meta UAVs (`u0`, `u1` in [`MESH_EMU_SPACE`]).
+    pub mesh_emu_uavs: Vec<(u32, V)>,
+    /// Emulated mesh pass-through VS SRV (`t0` in [`MESH_EMU_SPACE`]).
+    pub mesh_emu_srv: Option<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -802,6 +811,9 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            mesh_emu_cbv: None,
+            mesh_emu_uavs: Vec::new(),
+            mesh_emu_srv: None,
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -941,6 +953,76 @@ impl Shader {
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
+        h
+    }
+
+    /// Handle for the emulated mesh control CBV (`b0`, [`MESH_EMU_SPACE`]).
+    pub fn mesh_emu_cbv_handle(&mut self) -> V {
+        if let Some(h) = self.mesh_emu_cbv {
+            return h;
+        }
+        let z = self.m.i32(0);
+        let bind = [z, z, self.m.i32(MESH_EMU_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, z, f],
+        );
+        let h = self.annotate(block, h, 13, 16);
+        self.mesh_emu_cbv = Some(h);
+        h
+    }
+
+    /// Handle for an emulated mesh raw buffer UAV (`u<reg>`, [`MESH_EMU_SPACE`]).
+    pub fn mesh_emu_uav_handle(&mut self, reg: u32) -> V {
+        if let Some(&(_, h)) = self.mesh_emu_uavs.iter().find(|r| r.0 == reg) {
+            return h;
+        }
+        let r = self.m.i32(reg);
+        let bind = [r, r, self.m.i32(MESH_EMU_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.mesh_emu_uavs.push((reg, h));
+        h
+    }
+
+    /// Handle for the emulated mesh pass-through vertex SRV (`t0`, [`MESH_EMU_SPACE`]).
+    pub fn mesh_emu_srv_handle(&mut self) -> V {
+        if let Some(h) = self.mesh_emu_srv {
+            return h;
+        }
+        let z = self.m.i32(0);
+        let bind = [z, z, self.m.i32(MESH_EMU_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, z, f],
+        );
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.mesh_emu_srv = Some(h);
         h
     }
 

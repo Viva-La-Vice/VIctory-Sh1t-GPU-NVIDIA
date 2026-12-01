@@ -270,6 +270,7 @@ fn host_shader(s: Shader) -> HostShader {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         ray_tracing: Default::default(),
+        mesh_emulation: None,
     }
 }
 

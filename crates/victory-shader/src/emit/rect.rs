@@ -416,6 +416,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             ray_tracing: Default::default(),
+            mesh_emulation: None,
         };
         (
             host(crate::native::HwStage::Vs, vs),

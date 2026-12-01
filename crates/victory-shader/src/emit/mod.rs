@@ -164,11 +164,12 @@ pub use container::hash as container_hash;
 pub use sampler::StaticSampler;
 pub use lower::{
     RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_FLOOR_MISS, RAY_QUERY_FLOOR_TRACE, RAY_QUERY_OFF, RAY_QUERY_ON, RAY_QUERY_OWN_DONE, RAY_QUERY_PLACES, host_settings, lds_clamped, lds_clamped_mesh,
-    sampled_marks_on, set_host_max_wave, set_host_ray_query, set_host_rdna, with_pixel_mask, with_program,
+    sampled_marks_on, set_emulate_mesh, set_host_max_wave, set_host_ray_query, set_host_rdna, with_pixel_mask, with_program,
+    emulate_mesh,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_EMU_SPACE, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
@@ -509,6 +510,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
     out.extend_from_slice(&lower::host_ray_query().to_le_bytes());
+    out.push(u8::from(lower::emulate_mesh()));
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
@@ -544,6 +546,17 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     }
 }
 
+/// Paired pass-through vertex shader and layout for a software-emulated mesh stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct MeshEmulation {
+    /// Pass-through `vs_6_6` container reading `t0, space MESH_EMU_SPACE`.
+    pub vs_dxil: Vec<u8>,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub group_stride_bytes: u32,
+}
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
@@ -568,6 +581,10 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// When `emulate_mesh` is enabled for `HwStage::Ms`: `dxil` is a compute
+    /// shader and this holds the paired pass-through vertex shader and
+    /// scratch layout.
+    pub mesh_emulation: Option<MeshEmulation>,
     /// Where the program's walks of the title's ray tracing structures run:
     /// on the card's ray tracing cores or in shader arithmetic, and why.
     pub ray_tracing: RayTracing,
@@ -2051,6 +2068,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        mesh_emulation: None,
         // Where its walks run: the walks the lowering gave the card's ray
         // tracing cores, or why they are emulated.
         ray_tracing: l.ray_tracing,
@@ -2958,6 +2976,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             ray_tracing: Default::default(),
+            mesh_emulation: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2971,6 +2990,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 ray_tracing: Default::default(),
+                mesh_emulation: None,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3717,6 +3737,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             ray_tracing: Default::default(),
+            mesh_emulation: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3859,6 +3880,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            mesh_emulation: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let cases: [(u32, u32, u32, u32); 12] = [
@@ -4008,6 +4030,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                mesh_emulation: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -4168,6 +4191,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                mesh_emulation: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let out = host
@@ -4310,6 +4334,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 ray_tracing: Default::default(),
+                mesh_emulation: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -4836,6 +4861,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             ray_tracing: Default::default(),
+            mesh_emulation: None,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

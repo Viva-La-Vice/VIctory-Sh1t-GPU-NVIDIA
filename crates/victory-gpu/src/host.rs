@@ -137,6 +137,7 @@ pub(crate) fn mesh_emu_buffers() -> Option<MeshEmuBuffers> {
         meta_gpu,
     })
 }
+pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     /// Async compute queue for detile and other compute work (`VICTORY_ASYNC_COMPUTE=1`).

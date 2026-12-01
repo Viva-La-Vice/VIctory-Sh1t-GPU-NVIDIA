@@ -252,6 +252,18 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
+            let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+            let mesh = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS7,
+                    (&raw mut o7).cast(),
+                    size_of_val(&o7) as u32,
+                )
+                .is_ok()
+                && o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+            // Software mesh emulation takes over when the host has no mesh
+            // shader tier (`MeshShaderTier == 0`), such as older NVIDIA cards.
+            super::set_emulate_mesh(!mesh);
             Ok(Host { device })
         }
     }
@@ -745,6 +757,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        mesh_emulation: None,
         ray_tracing: Default::default(),
     }
 }

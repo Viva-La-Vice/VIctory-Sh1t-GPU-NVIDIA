@@ -49,12 +49,12 @@ use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
-use crate::pipeline::host::{HostPipeline, RootViewBinding};
+use crate::pipeline::host::{EmulatedMeshPipeline, HostPipeline, RootViewBinding};
 
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
@@ -6276,30 +6276,36 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", groups[0], 0);
-        let ran = if let Some(([x, y, z], _total)) = grid
+        let ran = if let Some(([x, y, z], total)) = grid
             && mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
         {
-            match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
-                    self.mesh_scissor(list, true);
-                    #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
+            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+                .and_then(|p| p.mesh_emu.as_ref())
+            {
+                self.dispatch_mesh_emu(list, p, [x, y, z], total)
+            } else {
+                match list.list.cast::<ID3D12GraphicsCommandList6>() {
+                    Ok(l6) => {
+                        #[cfg(feature = "diagnostics")]
+                        list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
+                        self.mesh_scissor(list, true);
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                            list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, total, &self.user);
+                        }
+                        self.program_draw(list);
+                        // SAFETY: an open list with the pipeline bound and a grid within host limits.
+                        unsafe { l6.DispatchMesh(x, y, z) };
+                        self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+                        self.mesh_scissor(list, false);
+                        self.finish_depth_writes(list);
+                        DRAWN.fetch_add(1, Ordering::Relaxed);
+                        true
                     }
-                    self.program_draw(list);
-                    // SAFETY: an open list with the pipeline bound and a grid within host limits.
-                    unsafe { l6.DispatchMesh(x, y, z) };
-                    self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
-                    self.mesh_scissor(list, false);
-                    self.finish_depth_writes(list);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
+                    Err(_) => false,
                 }
-                Err(_) => false,
             }
         } else {
             false
@@ -6309,6 +6315,147 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Dispatches a mesh shader through the compute + pass-through draw
+    /// emulation path (`MeshShaderTier == 0`, `VICTORY_MESH_FALLBACK`).
+    /// Runs the mesh-emulation compute shader (which expands the title's
+    /// mesh shader inputs into primitives in an output UAV), then draws
+    /// those primitives with the pass-through VS and the title's PS.
+    fn dispatch_mesh_emu(
+        &mut self,
+        list: &HostList,
+        emu: &EmulatedMeshPipeline,
+        groups: [u32; 3],
+        total: u32,
+    ) -> bool {
+        let l = &list.list;
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)
+            .expect("mesh_emu implies a host pipeline");
+
+        // Bind the compute pipeline (root signature + PSO).
+        let root = emu.cs_root.as_raw() as usize;
+        if self.host_roots[1] != root {
+            // SAFETY: an open list and a live root signature.
+            unsafe { l.SetComputeRootSignature(&emu.cs_root) };
+            self.host_roots[1] = root;
+        }
+        let pso = emu.cs_pso.as_raw() as usize;
+        if self.host_pipeline != pso {
+            // SAFETY: an open list and a live pipeline state.
+            unsafe { l.SetPipelineState(&emu.cs_pso) };
+            self.host_pipeline = pso;
+        }
+
+        // Control constants: group counts and total group count, read by
+        // the mesh-emulation prologue.
+        let constants = [groups[0], groups[1], groups[2], total];
+        // SAFETY: an open list; `constants` covers the 4 root constants.
+        unsafe {
+            l.SetComputeRoot32BitConstants(emu.cs_ctrl_param, 4, constants.as_ptr().cast(), 0);
+        }
+
+        // Output UAV (+meta UAV for atomic group-slot allocation): created
+        // per dispatch and kept alive until this list is reset.
+        let Some(host) = crate::host::host() else {
+            once!("no host device for mesh emulation buffers");
+            return false;
+        };
+        let out_bytes = u64::from(emu.group_stride_bytes) * u64::from(total);
+        let out_buf = {
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: plain buffer creation for mesh emu output UAV.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: out_bytes.max(1),
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut out,
+                )
+                .unwrap()
+            };
+            out.unwrap()
+        };
+        let meta_buf = {
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: plain buffer creation for mesh emu meta UAV.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 4,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut out,
+                )
+                .unwrap()
+            };
+            out.unwrap()
+        };
+        let out_gpu = unsafe { out_buf.GetGPUVirtualAddress() };
+        let meta_gpu = unsafe { meta_buf.GetGPUVirtualAddress() };
+        list.keep(&out_buf);
+        list.keep(&meta_buf);
+
+        // SAFETY: an open list and live buffer resources.
+        unsafe {
+            l.SetComputeRootUnorderedAccessView(emu.cs_out_uav_param, out_gpu);
+            l.SetComputeRootUnorderedAccessView(emu.cs_meta_uav_param, meta_gpu);
+        }
+
+        // Dispatch the mesh emulation compute shader.
+        // SAFETY: an open list with the compute pipeline bound.
+        unsafe { l.Dispatch(groups[0], groups[1], groups[2]) };
+
+        // Re-bind the graphics pipeline (root signature + PSO) for the draw
+        // pass: the compute dispatch changed the bound pipeline state.
+        self.host_pipeline = 0;
+        self.host_roots[0] = 0;
+        if !self.bind(list, p, false) {
+            return false;
+        }
+
+        // Bind the output UAV as the pass-through VS SRV (t0, space MESH_EMU_SPACE).
+        // SAFETY: an open list and a live buffer resource.
+        unsafe { l.SetGraphicsRootShaderResourceView(emu.vs_srv_param, out_gpu) };
+
+        // Draw: 3 vertices per primitive, max_primitives per group, total groups.
+        let count = total * 3 * emu.max_primitives;
+        // SAFETY: an open list with the graphics pipeline bound.
+        unsafe { l.DrawInstanced(count, 1, 0, 0) };
+
+        self.drew(Some(p));
+        self.finish_depth_writes(list);
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// The walls trace (`crate::host::walls_trace`): one log line per

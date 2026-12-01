@@ -85,6 +85,8 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// Emulated mesh compute + pass-through VS data when `emulate_mesh` is enabled.
+    pub mesh_emulation: Option<super::MeshEmulation>,
     /// Where the program's walks run: on the card's ray tracing cores (the
     /// walks lowered with a bound from them) or emulated, and why.
     pub ray_tracing: super::RayTracing,
@@ -372,6 +374,28 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// Software-emulated mesh state: the compute pass writes vertices and
+/// primitive indices into a scratch UAV, and the paired pass-through vertex
+/// shader reads them back. Present only when [`super::emulate_mesh`] is on.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct MeshEmuState {
+    outputs: Vec<SigElement>,
+    prims: Vec<SigElement>,
+    vertex_dwords: u32,
+    prim_dwords: u32,
+    verts_offset: u32,
+    prims_offset: u32,
+    group_stride_bytes: u32,
+    out_uav: V,
+    meta_uav: V,
+    group_offset: V,
+    capacity: V,
+    flags: V,
+    in_bounds: V,
+    group_base: V,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -454,6 +478,8 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Software-emulated mesh state when [`super::emulate_mesh`] is on.
+    mesh_emu: Option<MeshEmuState>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -688,6 +714,24 @@ static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether mesh shaders are lowered to a compute pass plus a pass-through
+/// vertex shader (for hosts with `MeshShaderTier == 0`); see
+/// [`set_emulate_mesh`].
+static EMULATE_MESH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether mesh shaders are lowered to a compute pass plus a pass-through
+/// vertex shader (for hosts with `MeshShaderTier == 0`, such as older NVIDIA
+/// cards). Set by the host once the device's mesh tier is known.
+pub fn set_emulate_mesh(on: bool) {
+    EMULATE_MESH.store(u32::from(on), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether mesh shaders are lowered to a compute pass plus a pass-through
+/// vertex shader.
+pub fn emulate_mesh() -> bool {
+    EMULATE_MESH.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
 
 thread_local! {
@@ -1589,6 +1633,7 @@ impl<'a> Lower<'a> {
             HashSet::default()
         };
         let mut no_barrier = HashSet::default();
+        let mut mesh_emu: Option<MeshEmuState> = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             // The group in whole console waves: a wave64 program sets all
@@ -1604,6 +1649,51 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            if emulate_mesh() {
+                let vectors = |els: &[SigElement]| {
+                    els.iter()
+                        .filter_map(|e| e.row)
+                        .map(|r| r + 1)
+                        .max()
+                        .unwrap_or(0)
+                };
+                let vertex_dwords = vectors(&x.outputs) * 4;
+                let prim_dwords = vectors(&x.prims) * 4;
+                let verts_offset = 4 * ms.max_primitives;
+                let prims_offset = verts_offset + 4 * ms.max_vertices * vertex_dwords;
+                let group_stride_bytes = prims_offset + 4 * ms.max_primitives * prim_dwords;
+                let out_uav = s.mesh_emu_uav_handle(0);
+                let meta_uav = s.mesh_emu_uav_handle(1);
+                let cbv = s.mesh_emu_cbv_handle();
+                let z = s.m.i32(0);
+                let ctrl = s.op(
+                    s.entry,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    s.t.cbuf_ret,
+                    59,
+                    &[cbv, z],
+                );
+                let group_offset = s.m.extract(s.entry, ctrl, 0);
+                let capacity = s.m.extract(s.entry, ctrl, 1);
+                let flags = s.m.extract(s.entry, ctrl, 2);
+                mesh_emu = Some(MeshEmuState {
+                    outputs: x.outputs.clone(),
+                    prims: x.prims.clone(),
+                    vertex_dwords,
+                    prim_dwords,
+                    verts_offset,
+                    prims_offset,
+                    group_stride_bytes,
+                    out_uav,
+                    meta_uav,
+                    group_offset,
+                    capacity,
+                    flags,
+                    in_bounds: z,
+                    group_base: z,
+                });
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -1746,6 +1836,7 @@ impl<'a> Lower<'a> {
             group_blocks,
             pair_safe: true,
             flat: None,
+            mesh_emu,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2607,8 +2698,13 @@ impl<'a> Lower<'a> {
             MEET_LDS_WRITES.store(self.lds_writes, std::sync::atomic::Ordering::Relaxed);
         }
         super::mesh_link::apply(&mut self.s);
+        let mesh_emulation = match (self.mesh_emu.take(), self.s.mesh.take()) {
+            (Some(emu), Some(mesh)) => Some(Self::build_passthrough_vs(emu, mesh)),
+            _ => None,
+        };
         Ok(Lowered {
             wave_size,
+            mesh_emulation,
             // (said by `lower_counted`, which knows whether the walks asked)
             ray_tracing: super::RayTracing::NoWalks,
             cmp_samplers,
@@ -2642,6 +2738,212 @@ impl<'a> Lower<'a> {
             user_data,
             samplers: self.samplers,
         })
+    }
+
+    /// Paired pass-through vertex shader (`vs_6_6`) reading `t0, space MESH_EMU_SPACE`
+    /// for an emulated mesh stage. Draws `3 * max_primitives` vertices per group
+    /// (`SV_InstanceID`).
+    fn build_passthrough_vs(
+        emu: MeshEmuState,
+        mesh: super::shader::Mesh,
+    ) -> super::MeshEmulation {
+        let mut s = Shader::new(false);
+        s.inputs = vec![
+            SigElement {
+                name: "SV_VertexID".into(),
+                index: 0,
+                kind: 1,
+                comp: 5,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 1,
+                usage: 1,
+                half: false,
+            },
+            SigElement {
+                name: "SV_InstanceID".into(),
+                index: 0,
+                kind: 2,
+                comp: 5,
+                interp: 0,
+                row: Some(1),
+                col: 0,
+                cols: 1,
+                usage: 1,
+                half: false,
+            },
+        ];
+        let out_vectors = emu
+            .outputs
+            .iter()
+            .filter_map(|e| e.row)
+            .map(|r| r + 1)
+            .max()
+            .unwrap_or(0);
+        struct VsOut {
+            id: usize,
+            is_pos: bool,
+            is_prim: bool,
+            comp: u8,
+            orig_row: u32,
+            col: u8,
+            cols: u8,
+        }
+        let mut sorted_outputs: Vec<_> = emu
+            .outputs
+            .into_iter()
+            .filter_map(|e| e.row.map(|r| (r, e)))
+            .collect();
+        sorted_outputs.sort_by_key(|(r, e)| (*r, e.col));
+        let mut sorted_prims: Vec<_> = emu
+            .prims
+            .into_iter()
+            .filter_map(|e| e.row.map(|r| (r, e)))
+            .collect();
+        sorted_prims.sort_by_key(|(r, e)| (*r, e.col));
+        let mut vs_outs = Vec::new();
+        for (orig_row, mut el) in sorted_outputs {
+            el.usage = (1 << el.cols) - 1;
+            let id = s.outputs.len();
+            vs_outs.push(VsOut {
+                id,
+                is_pos: el.kind == 3,
+                is_prim: false,
+                comp: el.comp,
+                orig_row,
+                col: el.col,
+                cols: el.cols,
+            });
+            s.outputs.push(el);
+        }
+        for (orig_row, mut el) in sorted_prims {
+            el.row = Some(out_vectors + orig_row);
+            el.interp = 1;
+            el.usage = (1 << el.cols) - 1;
+            let id = s.outputs.len();
+            vs_outs.push(VsOut {
+                id,
+                is_pos: false,
+                is_prim: true,
+                comp: el.comp,
+                orig_row,
+                col: el.col,
+                cols: el.cols,
+            });
+            s.outputs.push(el);
+        }
+
+        let srv = s.mesh_emu_srv_handle();
+        let b = s.entry;
+        let iu = s.m.undef(s.t.i32);
+        let z = s.m.i32(0);
+        let c0 = s.m.i8(0);
+        let vid = s.op(
+            b,
+            "loadInput.i32",
+            Attr::ReadNone,
+            s.t.i32,
+            4,
+            &[z, z, c0, iu],
+        );
+        let one = s.m.i32(1);
+        let gid = s.op(
+            b,
+            "loadInput.i32",
+            Attr::ReadNone,
+            s.t.i32,
+            4,
+            &[one, z, c0, iu],
+        );
+
+        let k3 = s.m.i32(3);
+        let prim_idx = s.m.bin(b, Bin::UDiv, vid, k3);
+        let corner = s.m.bin(b, Bin::URem, vid, k3);
+        let stride = s.m.i32(emu.group_stride_bytes);
+        let group_base = s.m.bin(b, Bin::Mul, gid, stride);
+
+        let k2 = s.m.i32(2);
+        let prim_byte = s.m.bin(b, Bin::Shl, prim_idx, k2);
+        let packed_off = s.m.bin(b, Bin::Add, group_base, prim_byte);
+        let align4 = s.m.i32(4);
+        let mask1 = s.m.i8(1);
+        let packed_r = s.op(
+            b,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[srv, packed_off, iu, mask1, align4],
+        );
+        let packed_f = s.m.extract(b, packed_r, 0);
+        let packed = s.m.cast(b, Cast::Bitcast, packed_f, s.t.i32);
+        let culled = s.m.cmp(b, pred::SLT, packed, z);
+
+        let k10 = s.m.i32(10);
+        let shift = s.m.bin(b, Bin::Mul, corner, k10);
+        let shifted = s.m.bin(b, Bin::LShr, packed, shift);
+        let mask9 = s.m.i32(0x1FF);
+        let raw_vidx = s.m.bin(b, Bin::And, shifted, mask9);
+        let max_v_m1 = s.m.i32(mesh.max_vertices.saturating_sub(1));
+        let v_over = s.m.cmp(b, pred::IUGT, raw_vidx, max_v_m1);
+        let v_idx = s.m.select(b, v_over, max_v_m1, raw_vidx);
+
+        let v_stride_b = s.m.i32(emu.vertex_dwords * 4);
+        let v_off = s.m.bin(b, Bin::Mul, v_idx, v_stride_b);
+        let verts_off_v = s.m.i32(emu.verts_offset);
+        let v_base_0 = s.m.bin(b, Bin::Add, group_base, verts_off_v);
+        let v_base = s.m.bin(b, Bin::Add, v_base_0, v_off);
+
+        let p_stride_b = s.m.i32(emu.prim_dwords * 4);
+        let p_off = s.m.bin(b, Bin::Mul, prim_idx, p_stride_b);
+        let prims_off_v = s.m.i32(emu.prims_offset);
+        let p_base_0 = s.m.bin(b, Bin::Add, group_base, prims_off_v);
+        let p_base = s.m.bin(b, Bin::Add, p_base_0, p_off);
+
+        let nan_i = s.m.i32(0x7FC0_0000);
+        for out in &vs_outs {
+            let base = if out.is_prim { p_base } else { v_base };
+            for c in 0..out.cols {
+                let slot = out.orig_row * 4 + u32::from(out.col + c);
+                let byte = s.m.i32(slot * 4);
+                let addr = s.m.bin(b, Bin::Add, base, byte);
+                let r = s.op(
+                    b,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    s.t.res_ret,
+                    139,
+                    &[srv, addr, iu, mask1, align4],
+                );
+                let val_f = s.m.extract(b, r, 0);
+                let (suffix, val) = if out.is_pos {
+                    let as_i = s.m.cast(b, Cast::Bitcast, val_f, s.t.i32);
+                    let sel = s.m.select(b, culled, nan_i, as_i);
+                    (".f32", s.m.cast(b, Cast::Bitcast, sel, s.t.f32))
+                } else if out.comp == 9 {
+                    (".f32", val_f)
+                } else {
+                    (".i32", s.m.cast(b, Cast::Bitcast, val_f, s.t.i32))
+                };
+                let args = [s.m.i32(out.id as u32), z, s.m.i8(c), val];
+                s.op(
+                    b,
+                    &format!("storeOutput{suffix}"),
+                    Attr::NoUnwind,
+                    s.t.void,
+                    5,
+                    &args,
+                );
+            }
+        }
+        s.m.terminate(b, Term::Ret);
+        super::MeshEmulation {
+            vs_dxil: s.finish(),
+            max_vertices: mesh.max_vertices,
+            max_primitives: mesh.max_primitives,
+            group_stride_bytes: emu.group_stride_bytes,
+        }
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -5606,6 +5908,119 @@ impl<'a> Lower<'a> {
                 void,
                 169,
                 &[index, z, z, z],
+            );
+            self.end_guarded(at, &[]);
+        }
+        Ok(())
+    }
+
+    /// Software mesh emulation prologue: resolves the output group slot (direct or
+    /// atomic across multi-record indirect dispatches), checks group capacity, and
+    /// pre-marks all primitive index slots of the group as culled (`0x8000_0000`).
+    fn mesh_emu_prologue(&mut self, mesh: super::shader::Mesh, threads: u32) -> Result<(), Why> {
+        let (capacity, flags, out_uav, meta_uav, group_stride_bytes) = {
+            let emu = self.mesh_emu.as_ref().expect("mesh_emu");
+            (
+                emu.capacity,
+                emu.flags,
+                emu.out_uav,
+                emu.meta_uav,
+                emu.group_stride_bytes,
+            )
+        };
+        let Val::I32(gid) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let flat = self.mesh_thread();
+        let head = self.cur;
+        let z = self.s.m.i32(0);
+        let is_atomic = self.s.m.cmp(head, pred::NE, flags, z);
+        let det_blk = self.s.m.new_block();
+        let atomic_blk = self.s.m.new_block();
+        let inc_blk = self.s.m.new_block();
+        let after_inc_blk = self.s.m.new_block();
+        let join_blk = self.s.m.new_block();
+        self.s.m.terminate(head, Term::CondBr(is_atomic, atomic_blk, det_blk));
+
+        self.s.m.terminate(det_blk, Term::Br(join_blk));
+
+        let is_t0 = self.s.m.cmp(atomic_blk, pred::EQ, flat, z);
+        self.s.m.terminate(atomic_blk, Term::CondBr(is_t0, inc_blk, after_inc_blk));
+
+        let mesh_group_arr = self.s.m.array(1, self.s.t.i32);
+        let mesh_group = self.s.m.global("mesh_group", mesh_group_arr, 3);
+        let one = self.s.m.i32(1);
+        let four = self.s.m.i32(4);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let alloc_g = self.s.op(
+            inc_blk,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            self.s.t.i32,
+            78,
+            &[meta_uav, z, four, iu, iu, one],
+        );
+        let mg_ptr_w = self.s.m.element(inc_blk, mesh_group, z);
+        self.s.m.store(inc_blk, mg_ptr_w, alloc_g);
+        self.s.m.terminate(inc_blk, Term::Br(after_inc_blk));
+
+        let mode = self.s.m.i32(1 | 8);
+        self.s.op(
+            after_inc_blk,
+            "barrier",
+            Attr::NoDuplicate,
+            self.s.t.void,
+            80,
+            &[mode],
+        );
+        let mg_ptr_r = self.s.m.element(after_inc_blk, mesh_group, z);
+        let g_lds = self.s.m.load(after_inc_blk, mg_ptr_r);
+        self.s.m.terminate(after_inc_blk, Term::Br(join_blk));
+
+        self.cur = join_blk;
+        let out_group = self.s.m.phi(join_blk, self.s.t.i32);
+        self.s
+            .m
+            .set_phi(out_group, vec![(gid, det_blk), (g_lds, after_inc_blk)]);
+        let in_bounds = self.s.m.cmp(join_blk, pred::IULT, out_group, capacity);
+        let stride = self.s.m.i32(group_stride_bytes);
+        let group_base = self.s.m.bin(join_blk, Bin::Mul, out_group, stride);
+        if let Some(emu) = self.mesh_emu.as_mut() {
+            emu.in_bounds = in_bounds;
+            emu.group_base = group_base;
+        }
+
+        let max_p = self.s.m.i32(mesh.max_primitives);
+        let cull = self.s.m.i32(0x8000_0000);
+        let k2 = self.s.m.i32(2);
+        let mask1 = self.s.m.i8(1);
+        let four = self.s.m.i32(4);
+        for k in 0..mesh.max_primitives.div_ceil(threads.max(1)) {
+            let c = self.cur;
+            let p = if k == 0 {
+                flat
+            } else {
+                let off = self.s.m.i32(k * threads);
+                self.s.m.bin(c, Bin::Add, flat, off)
+            };
+            let need_p_check = k > 0 || threads > mesh.max_primitives;
+            let guard = if need_p_check {
+                let p_ok = self.s.m.cmp(c, pred::IULT, p, max_p);
+                self.s.m.bin(c, Bin::And, in_bounds, p_ok)
+            } else {
+                in_bounds
+            };
+            let at = self.begin_guarded(Some(guard));
+            let bc = self.cur;
+            let byte = self.s.m.bin(bc, Bin::Shl, p, k2);
+            let addr = self.s.m.bin(bc, Bin::Add, group_base, byte);
+            self.s.op(
+                bc,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                self.s.t.void,
+                140,
+                &[out_uav, addr, iu, cull, iu, iu, iu, mask1, four],
             );
             self.end_guarded(at, &[]);
         }

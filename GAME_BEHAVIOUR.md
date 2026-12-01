@@ -28,3 +28,6 @@ longer set or offer `VICTORY_RT_*`, `VICTORY_BVH_BUILDER` or
 capability to run. Translator-side `RayTracing` bookkeeping remains and is the
 next removal target. `cargo check -p victory-gpu` passed before the script and
 document edits; no title run was made this pass.
+
+## 2026-12-01 - Mesh emulation TDR investigation
+Suspected (code analysis, no GPU run): mesh emulation adds GPU compute dispatches (`dispatch_mesh_emu` in draw.rs) that run the mesh-expansion compute shader followed by a pass-through draw. Per-dispatch work includes: output UAV buffer creation (default TDR-safe, device-local), compute shader dispatch with atomic group-slot allocation and barriers, and an instanced draw. The TdrDelay default (2 s) should suffice for typical mesh sizes; very complex meshes with large dispatch grids could approach it. Present at each frame boundary resets the TDR timer. No code change made yet; monitor TdrDelay when running with `VICTORY_MESH_FALLBACK=1` on GTX-class hardware.

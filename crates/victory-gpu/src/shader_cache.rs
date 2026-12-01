@@ -13,14 +13,14 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, CacheKey, Converter};
-use victory_shader::emit::{HostShader, RayTracing, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, MeshEmulation, RayTracing, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
 /// The form of an entry. The fingerprint (`build.rs`) reads this file without its
 /// comments, but an `encode` or `decode` change can leave old entries readable and
 /// wrong: raise this when entries of the old form must not be read back.
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 
 /// The helpers of the build script's fingerprint, tested here.
 #[cfg(test)]
@@ -294,6 +294,11 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    // Whether mesh shaders are emulated (`set_emulate_mesh`, on when the host
+    // has no mesh shader tier): a translation made with emulation carries
+    // `mesh_emulation` data that one made without lacks, and a cache entry
+    // of one kind must not be served to a device of the other.
+    hash.update(&[u8::from(victory_shader::emit::emulate_mesh())]);
     *hash.finalize().as_bytes()
 }
 
@@ -890,7 +895,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn version(&self) -> u32 {
         // The build fingerprint in the input does the versioning.
-        1
+        2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
@@ -1050,6 +1055,13 @@ fn encoded_len(s: &HostShader) -> usize {
         + 20 * s.root_indexed_views.len()
         // Where its walks of the title's ray tracing structures run (`encode`'s last two dwords).
         + 4 * s.ray_tracing.words().len()
+        // Whether an emulated mesh stage is paired with a pass-through VS (`encode` below).
+        + 4
+        + s
+            .mesh_emulation
+            .as_ref()
+            .map(|e| 4 + e.vs_dxil.len() + 12)
+            .unwrap_or(0)
 }
 
 /// Little-endian words and length-prefixed lists.
@@ -1113,6 +1125,15 @@ fn encode(s: &HostShader) -> Vec<u8> {
     // Where its walks of the title's ray tracing structures run (two dwords).
     for value in s.ray_tracing.words() {
         word(&mut out, value);
+    }
+    // Emulated mesh stage plus its pass-through VS, when present.
+    word(&mut out, s.mesh_emulation.is_some() as u32);
+    if let Some(emu) = &s.mesh_emulation {
+        word(&mut out, emu.vs_dxil.len() as u32);
+        out.extend(&emu.vs_dxil);
+        word(&mut out, emu.max_vertices);
+        word(&mut out, emu.max_primitives);
+        word(&mut out, emu.group_stride_bytes);
     }
     out
 }
@@ -1190,6 +1211,21 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     // (an entry written before the walks were noted ends here: refused)
     let ray_tracing = RayTracing::from_words([r.word()?, r.word()?])?;
+    let mesh_emulation = if r.word()? != 0 {
+        let n = r.count(1)?;
+        let mut vs_dxil = r.take(n)?;
+        let max_vertices = r.word()?;
+        let max_primitives = r.word()?;
+        let group_stride_bytes = r.word()?;
+        Some(MeshEmulation {
+            vs_dxil: vs_dxil.to_vec(),
+            max_vertices,
+            max_primitives,
+            group_stride_bytes,
+        })
+    } else {
+        None
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -1200,6 +1236,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        mesh_emulation,
         ray_tracing,
     })
 }
@@ -1275,6 +1312,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            mesh_emulation: None,
             ray_tracing: RayTracing::Emulated(RayTracing::NOT_RECOGNISED),
         }
     }
@@ -1588,9 +1626,9 @@ mod tests {
         empty.root_srvs.clear();
         empty.root_uavs.clear();
         empty.root_indexed_views.clear();
-        // 40, and this fork's two ray tracing dwords.
-        assert_eq!(encoded_len(&empty), 48);
-        assert_eq!(encode(&empty).len(), 48);
+        // 40, two ray tracing dwords, and the emulated-mesh flag dword.
+        assert_eq!(encoded_len(&empty), 52);
+        assert_eq!(encode(&empty).len(), 52);
         assert_eq!(decode(&encode(&empty)), Some(empty));
     }
 

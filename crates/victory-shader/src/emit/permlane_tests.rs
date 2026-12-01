@@ -107,6 +107,7 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
         root_uavs: result.root_uavs,
         root_indexed_views: res.root_indexed_views,
         ray_tracing: Default::default(),
+        mesh_emulation: None,
     };
     match validator::Validator::load(validator::Validator::default_path().as_deref()) {
         Ok(mut v) => {
