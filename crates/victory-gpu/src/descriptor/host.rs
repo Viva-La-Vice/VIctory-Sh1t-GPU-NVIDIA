@@ -6998,6 +6998,37 @@ fn make_twinned(
                 {
                     from_base(desc, copy.base);
                 }
+                // The title's view dimension must match the texture's actual
+                // dimension: a 3D view on a 2D texture, a cube view on a
+                // non-cube texture, etc. makes CreateShaderResourceView fail
+                // and the GPU later removes the device with INVALID_CALL.
+                // Leave a null view instead of an invalid descriptor slot.
+                if let Some(srv) = &desc {
+                    let rd = unsafe { texture.GetDesc() };
+                    let view_dim = srv.ViewDimension.0 as u32;
+                    let res_dim = rd.Dimension.0 as u32;
+                    let compatible = if res_dim == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 {
+                        view_dim == D3D12_SRV_DIMENSION_BUFFER.0 as u32
+                    } else if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE1D.0 as u32 {
+                        view_dim == D3D12_SRV_DIMENSION_TEXTURE1D.0 as u32
+                            || view_dim == D3D12_SRV_DIMENSION_TEXTURE1DARRAY.0 as u32
+                    } else if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 {
+                        view_dim == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32
+                            || view_dim == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32
+                            || view_dim == D3D12_SRV_DIMENSION_TEXTURE2DMS.0 as u32
+                            || view_dim == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY.0 as u32
+                            || view_dim == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32
+                            || view_dim == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32
+                    } else if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 as u32 {
+                        view_dim == D3D12_SRV_DIMENSION_TEXTURE3D.0 as u32
+                    } else {
+                        false
+                    };
+                    if !compatible {
+                        null_for(view, at);
+                        return None;
+                    }
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
