@@ -6443,6 +6443,15 @@ impl State {
             return false;
         }
 
+        // The pass-through draw needs the graphics PSO, not the compute PSO
+        // `bind` just set (p.pso is the compute pipeline of this mesh program).
+        let gpu_so = emu.graphics_pso.as_raw() as usize;
+        if self.host_pipeline != gpu_so {
+            // SAFETY: an open list and a live pipeline state.
+            unsafe { l.SetPipelineState(&emu.graphics_pso) };
+            self.host_pipeline = gpu_so;
+        }
+
         // Bind the output UAV as the pass-through VS SRV (t0, space MESH_EMU_SPACE).
         // SAFETY: an open list and a live buffer resource.
         unsafe { l.SetGraphicsRootShaderResourceView(emu.vs_srv_param, out_gpu) };
