@@ -927,7 +927,7 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        if mesh.is_some() && !host()?.mesh_shaders().0 {
             let candidate = crate::asked_for!("VICTORY_MESH_FALLBACK")
                 && host()?.mesh_fallback_candidate();
             if candidate {
@@ -2364,7 +2364,7 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU here
         };
-        if !host.mesh_shaders() {
+        if !host.mesh_shaders().0 {
             eprintln!("no host mesh shader support; skipped");
             return;
         }

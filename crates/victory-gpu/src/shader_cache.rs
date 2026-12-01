@@ -299,6 +299,9 @@ fn build() -> [u8; 32] {
     // `mesh_emulation` data that one made without lacks, and a cache entry
     // of one kind must not be served to a device of the other.
     hash.update(&[u8::from(victory_shader::emit::emulate_mesh())]);
+    // Whether software barycentrics emulation is enabled: the pass-through VS
+    // emits barycentrics, changing its signature and the pixel shader's inputs.
+    hash.update(&[u8::from(victory_shader::emit::emulate_barycentrics())]);
     *hash.finalize().as_bytes()
 }
 

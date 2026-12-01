@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -78,13 +78,15 @@ pub(crate) fn mesh_emu_buffers() -> Option<MeshEmuBuffers> {
     if !host.mesh_fallback_candidate() {
         return None;
     }
-    let slot_count = mesh_batch_limit();
+    // Adjust slot count based on VRAM budget: 6GB cards use fewer slots.
+    let vram_budget_mb = host.video_memory().map(|v| v[0] >> 20).unwrap_or(8192);
+    let slot_count = mesh_batch_limit().min(if vram_budget_mb <= 6144 { 4 } else { 8 });
     let out_size: u64 = mesh_slot_bytes(slot_count);
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
-    let make = |bytes: u64, label: &str| -> windows::core::Result<ID3D12Resource> {
+    let make = |bytes: u64, _label: &str| -> windows::core::Result<ID3D12Resource> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: bytes,
@@ -128,6 +130,9 @@ pub(crate) fn mesh_emu_buffers() -> Option<MeshEmuBuffers> {
     let meta_buf = make(256, "mesh_emu_meta").ok()?;
     let meta_gpu = unsafe { meta_buf.GetGPUVirtualAddress() };
     let (out_buf, out_gpu) = (slots[0].0.clone(), slots[0].1);
+    let total_mb = (out_size * slots.len() as u64 + 256) >> 20;
+    crate::pool::mesh_emu_vram_add(total_mb);
+    tracing::info!(slots = slots.len(), slot_mb = out_size >> 20, total_mb, "mesh emulation ring allocated");
     Some(MeshEmuBuffers {
         slots,
         out_buf,
@@ -2584,6 +2589,14 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// Async compute command list for mesh emulation and other compute work
+    /// (`VICTORY_ASYNC_COMPUTE=1`). Recorded on the compute queue to overlap
+    /// with graphics work on Pascal and later.
+    compute_allocator: Mutex<Option<ID3D12CommandAllocator>>,
+    compute_list: Mutex<Option<ID3D12GraphicsCommandList>>,
+    compute_fence: OnceLock<ID3D12Fence>,
+    compute_fence_value: AtomicU64,
+    has_compute_work: AtomicBool,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -7731,9 +7744,9 @@ fn hand_back(back: &[Declared]) {
 
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
-    /// mesh shaders need both); logged once.
-    pub(crate) fn mesh_shaders(&self) -> bool {
-        static MESH: OnceLock<bool> = OnceLock::new();
+    /// mesh shaders need both); logged once. Returns (mesh_shaders_supported, barycentrics_supported).
+    pub(crate) fn mesh_shaders(&self) -> (bool, bool) {
+        static MESH: OnceLock<(bool, bool)> = OnceLock::new();
         *MESH.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
             let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
@@ -7789,8 +7802,14 @@ impl Host {
                 barycentrics = bary_ok && o3.BarycentricsSupported.as_bool(),
                 "host mesh shader support (audit)"
             );
-            mesh
+            (mesh, bary_ok && o3.BarycentricsSupported.as_bool())
         })
+    }
+
+    /// Whether the host supports hardware barycentrics (for mesh shader
+    /// emulation: if false, the pass-through VS must emit barycentrics).
+    pub(crate) fn barycentrics_supported(&self) -> bool {
+        self.mesh_shaders().1
     }
 
     /// Whether the host lacks mesh shaders but could run the compute-based
@@ -7820,6 +7839,14 @@ impl Host {
         };
         ok && options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
             && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
+    }
+
+    /// Whether the mesh emulation path needs software barycentrics emulation:
+    /// mesh fallback is selected, but the hardware does not support barycentrics.
+    pub(crate) fn mesh_emulation_needs_software_barycentrics(&self) -> bool {
+        crate::asked_for!("VICTORY_MESH_FALLBACK")
+            && self.mesh_fallback_candidate()
+            && !self.barycentrics_supported()
     }
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();
@@ -7982,6 +8009,12 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                // Async compute fields for mesh emulation
+                compute_allocator: Mutex::default(),
+                compute_list: Mutex::default(),
+                compute_fence: OnceLock::new(),
+                compute_fence_value: AtomicU64::new(0),
+                has_compute_work: AtomicBool::new(false),
             })
         }
     }
@@ -10709,6 +10742,40 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
+        // Execute async compute lists before graphics lists
+        // This runs mesh emulation compute dispatches on the compute queue
+        // and waits for them on the graphics queue for cross-queue sync.
+        let compute_fence_values: Vec<(Option<ID3D12Fence>, u64)> = if async_compute() {
+            if let Some(compute_queue) = self.compute_queue() {
+                let mut values = Vec::new();
+                for list in runs {
+                    if list.has_compute_work() {
+                        if let Some(compute_list) = list.compute_list.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                            // Execute the compute list
+                            unsafe {
+                                if let Some(list_cast) = compute_list.cast().ok() {
+                                    compute_queue.ExecuteCommandLists(&[Some(list_cast)]);
+                                }
+                            }
+                            // Signal the compute fence
+                            if let Some(fence) = list.compute_fence() {
+                                let fence_value = list.next_compute_fence_value();
+                                unsafe {
+                                    compute_queue.Signal(fence, fence_value).ok()?;
+                                }
+                                values.push((Some(fence.clone()), fence_value));
+                            }
+                        }
+                        list.set_has_compute_work(false);
+                    }
+                }
+                values
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
@@ -10716,6 +10783,12 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 before_send(&self.queue);
+                // Wait for async compute work to complete before executing graphics work
+                for (fence_opt, fence_value) in &compute_fence_values {
+                    if let Some(fence) = fence_opt {
+                        self.queue.Wait(fence, *fence_value).ok()?;
+                    }
+                }
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
                 let waited = self
@@ -11273,6 +11346,54 @@ impl HostList {
         }
     }
 
+    /// Gets or creates the async compute command list for this host list.
+    /// Used for mesh emulation compute dispatches when `VICTORY_ASYNC_COMPUTE=1`.
+    pub(crate) fn compute_list(&self) -> Option<ID3D12GraphicsCommandList> {
+        if !async_compute() {
+            return None;
+        }
+        let host = host()?;
+        // Get or create the compute allocator
+        let mut allocator_guard = self.compute_allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let allocator = allocator_guard.get_or_insert_with(|| unsafe {
+            host.device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)
+                .expect("create compute command allocator")
+        }).clone();
+        // Get or create the compute command list
+        let mut list_guard = self.compute_list.lock().unwrap_or_else(|e| e.into_inner());
+        let list = list_guard.get_or_insert_with(|| unsafe {
+            host.device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)
+                .expect("create compute command list")
+        }).clone();
+        Some(list)
+    }
+
+    /// Gets or creates the compute fence for cross-queue synchronization.
+    pub(crate) fn compute_fence(&self) -> Option<&ID3D12Fence> {
+        let host = host()?;
+        let fence = self.compute_fence.get_or_init(|| unsafe {
+            host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("create compute fence")
+        });
+        Some(fence)
+    }
+
+    /// Marks that this list has async compute work pending.
+    pub(crate) fn set_has_compute_work(&self, has_work: bool) {
+        self.has_compute_work.store(has_work, Ordering::Release);
+    }
+
+    /// Checks if this list has async compute work pending.
+    pub(crate) fn has_compute_work(&self) -> bool {
+        self.has_compute_work.load(Ordering::Acquire)
+    }
+
+    /// Increments and returns the next compute fence value.
+    pub(crate) fn next_compute_fence_value(&self) -> u64 {
+        self.compute_fence_value.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Closes the list; a close that fails ends the run ([`fail`]), or, inside
     /// [`quiet::quietly`], is only counted.
     pub(crate) fn close(&self) {
@@ -11365,6 +11486,13 @@ impl HostList {
             unsafe {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+            }
+        }
+        // Close the async compute list if it has work
+        if step(12) && self.has_compute_work() {
+            if let Some(compute_list) = self.compute_list.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                // SAFETY: our compute list.
+                unsafe { compute_list.Close() }?;
             }
         }
         // SAFETY: our list.
