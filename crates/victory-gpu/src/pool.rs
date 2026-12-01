@@ -718,21 +718,6 @@ fn take_from_with_growth<B: Clone + 'static>(
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes of mesh emulation ring buffers (for VRAM ledger).
-static MESH_EMU_VRAM: AtomicU64 = AtomicU64::new(0);
-
-/// Add `mb` MiB to the mesh emulation VRAM counter.
-pub(crate) fn mesh_emu_vram_add(mb: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    MESH_EMU_VRAM.fetch_add(mb << 20, Relaxed);
-}
-
-/// Mesh emulation VRAM in MiB (for VRAM ledger).
-pub(crate) fn mesh_emu_vram_mb() -> u64 {
-    use std::sync::atomic::Ordering::Relaxed;
-    MESH_EMU_VRAM.load(Relaxed) >> 20
-}
-
 /// Free bytes available for placement in existing texture blocks.
 /// Returned pieces begin contributing when reclaim makes their ranges reusable.
 pub(crate) fn texture_room() -> u64 {
@@ -903,8 +888,6 @@ pub(crate) fn vram_ledger() {
 
     let placed_mb = mb(crate::inplace::windows_mb() + crate::inplace::buffers_mb());
 
-    let mesh_emu_mb = crate::pool::mesh_emu_vram_mb();
-
     let [budget, used, _, shared] = crate::host::host().and_then(|h| h.video_memory()).unwrap_or([0,0,0,0]);
 
     tracing::warn!(
@@ -912,12 +895,12 @@ pub(crate) fn vram_ledger() {
          textures: blocks {} MB, held {} MB, free {} MB | \
          staging {} MB | uploads {} MB | shared heap {} MB | \
          render targets {} MB | card copies {} MB (refused {} MB) | \
-         inplace {} MB | mesh_emu {} MB",
+         inplace {} MB",
         mb(budget), mb(used), mb(shared),
         tex_blocks_mb, tex_held_mb, tex_free_mb,
         staging_mb, upload_blocks_mb, shared_blocks_mb,
         rt_kept_mb, card_copies_mb, card_refused_mb,
-        placed_mb, mesh_emu_mb
+        placed_mb
     );
 }
 

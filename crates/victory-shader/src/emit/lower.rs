@@ -721,11 +721,6 @@ pub fn set_host_max_wave(lanes: u32) {
 /// [`set_emulate_mesh`].
 static EMULATE_MESH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Whether the pass-through vertex shader should emit software barycentrics
-/// (for hosts without hardware barycentrics support). Set by the host when
-/// mesh emulation is enabled but hardware barycentrics are not available.
-static EMULATE_BARYCENTRICS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
 /// Whether mesh shaders are lowered to a compute pass plus a pass-through
 /// vertex shader (for hosts with `MeshShaderTier == 0`, such as older NVIDIA
 /// cards). Set by the host once the device's mesh tier is known.
@@ -733,20 +728,10 @@ pub fn set_emulate_mesh(on: bool) {
     EMULATE_MESH.store(u32::from(on), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the pass-through vertex shader should emit software barycentrics.
-pub fn set_emulate_barycentrics(on: bool) {
-    EMULATE_BARYCENTRICS.store(u32::from(on), std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Whether mesh shaders are lowered to a compute pass plus a pass-through
 /// vertex shader.
 pub fn emulate_mesh() -> bool {
     EMULATE_MESH.load(std::sync::atomic::Ordering::Relaxed) != 0
-}
-
-/// Whether the pass-through vertex shader should emit software barycentrics.
-pub fn emulate_barycentrics() -> bool {
-    EMULATE_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
 
 thread_local! {
@@ -2789,7 +2774,6 @@ impl<'a> Lower<'a> {
                 half: false,
             },
         ];
-        let software_bary = emulate_barycentrics();
         let out_vectors = emu
             .outputs
             .iter()
@@ -2850,29 +2834,6 @@ impl<'a> Lower<'a> {
             s.outputs.push(el);
         }
 
-        // Software barycentrics emulation: add SV_Barycentrics output with
-        // perspective-correct interpolation. The pass-through VS computes
-        // (1,0,0), (0,1,0), or (0,0,1) based on corner = SV_VertexID % 3,
-        // and the rasterizer interpolates these to produce correct barycentrics.
-        let bary_id = if software_bary {
-            let id = s.outputs.len();
-            s.outputs.push(SigElement {
-                name: "SV_Barycentrics".into(),
-                index: 0,
-                kind: 28,
-                comp: 9,
-                interp: 2,
-                row: None,
-                col: 0,
-                cols: 3,
-                usage: 7,
-                half: false,
-            });
-            Some(id)
-        } else {
-            None
-        };
-
         let srv = s.mesh_emu_srv_handle();
         let b = s.entry;
         let iu = s.m.undef(s.t.i32);
@@ -2901,24 +2862,6 @@ impl<'a> Lower<'a> {
         let corner = s.m.bin(b, Bin::URem, vid, k3);
         let stride = s.m.i32(emu.group_stride_bytes);
         let group_base = s.m.bin(b, Bin::Mul, gid, stride);
-
-        // Software barycentrics: compute (1,0,0), (0,1,0), or (0,0,1) based on corner.
-        let (bary_u, bary_v, bary_w) = if software_bary {
-            let two_i = s.m.i32(2);
-            let c0 = s.m.cmp(b, pred::EQ, corner, z);
-            let c1 = s.m.cmp(b, pred::EQ, corner, one);
-            let c2 = s.m.cmp(b, pred::EQ, corner, two_i);
-            let one_f = s.m.f32(1.0f32.to_bits());
-            let zero_f = s.m.f32(0.0f32.to_bits());
-            let select_c1_zero = s.m.select(b, c1, zero_f, zero_f);
-            let select_c0_zero = s.m.select(b, c0, zero_f, zero_f);
-            let u = s.m.select(b, c0, one_f, select_c1_zero);
-            let v = s.m.select(b, c1, one_f, select_c0_zero);
-            let w = s.m.select(b, c2, one_f, select_c0_zero);
-            (Some(u), Some(v), Some(w))
-        } else {
-            (None, None, None)
-        };
 
         let k2 = s.m.i32(2);
         let prim_byte = s.m.bin(b, Bin::Shl, prim_idx, k2);
@@ -2992,42 +2935,8 @@ impl<'a> Lower<'a> {
                     5,
                     &args,
                 );
-}
-        }
-
-        // Store software barycentrics if enabled.
-        if software_bary {
-            if let Some(bary_id) = bary_id {
-                let args_u = [s.m.i32(bary_id as u32), z, s.m.i8(0), bary_u.unwrap()];
-                let args_v = [s.m.i32(bary_id as u32), z, s.m.i8(1), bary_v.unwrap()];
-                let args_w = [s.m.i32(bary_id as u32), z, s.m.i8(2), bary_w.unwrap()];
-                s.op(
-                    b,
-                    "storeOutput.f32",
-                    Attr::NoUnwind,
-                    s.t.void,
-                    5,
-                    &args_u,
-                );
-                s.op(
-                    b,
-                    "storeOutput.f32",
-                    Attr::NoUnwind,
-                    s.t.void,
-                    5,
-                    &args_v,
-                );
-                s.op(
-                    b,
-                    "storeOutput.f32",
-                    Attr::NoUnwind,
-                    s.t.void,
-                    5,
-                    &args_w,
-                );
             }
         }
-
         s.m.terminate(b, Term::Ret);
         super::MeshEmulation {
             vs_dxil: s.finish(),

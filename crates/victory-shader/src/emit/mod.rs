@@ -164,8 +164,8 @@ pub use container::hash as container_hash;
 pub use sampler::StaticSampler;
 pub use lower::{
     RAY_QUERY_BOUND, RAY_QUERY_CHECK, RAY_QUERY_CHECK_GUIDED, RAY_QUERY_CHECK_NATIVE, RAY_QUERY_MASKED, RAY_QUERY_NATIVE, RAY_QUERY_NATIVE_CARD, RAY_QUERY_FLOOR_MISS, RAY_QUERY_FLOOR_TRACE, RAY_QUERY_OFF, RAY_QUERY_ON, RAY_QUERY_OWN_DONE, RAY_QUERY_PLACES, host_settings, lds_clamped, lds_clamped_mesh,
-    sampled_marks_on, set_emulate_mesh, set_emulate_barycentrics, set_host_max_wave, set_host_ray_query, set_host_rdna, with_pixel_mask, with_program,
-    emulate_mesh, emulate_barycentrics,
+    sampled_marks_on, set_emulate_mesh, set_host_max_wave, set_host_ray_query, set_host_rdna, with_pixel_mask, with_program,
+    emulate_mesh,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

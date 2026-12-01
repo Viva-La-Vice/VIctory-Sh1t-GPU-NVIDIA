@@ -1,6 +1,6 @@
-# Mesh fallback plan (Phase 1) — IMPLEMENTED
+# Mesh fallback plan (Phase 1)
 
-Source reference: `community/bymsec-victory-rx580` (GPL-3.0). Clones `abdellahgh01/VIctory-RX580` and `kalinizer/victory-polaris` are also GPL-3.0 and share the same emulation shape. No code copied; this is read-only mapping.
+Source reference: `community/bymsec-victory-rx580` (GPL-3.0). Clones `abdellahgh01/VIctory-RX580` and `kalinizer/victory-polaris` are also GPL-3.0 and share the same emulation shape. No code copied yet; this is read-only mapping.
 
 ## What bymsec does
 
@@ -11,69 +11,28 @@ Source reference: `community/bymsec-victory-rx580` (GPL-3.0). Clones `abdellahgh
 - Indirect draws batched in `crates/victory-gpu/src/indirect/batch.rs` and `indirect.rs`; compute->draw barrier recorded between compute dispatch and draw (resource state transitions on scratch buffers).
 - Shader-model needs: wave ops, SM 6.6 for cs/vs, `ResourceDescriptorHeap[]` usage in mesh_emu. No 64-bit atomics observed.
 
-## Implemented changes (2026-12-01)
+## Conflict points vs our tree
 
-### 1. Pipeline host gate (`pipeline/host.rs`)
-- When `VICTORY_MESH_FALLBACK=1` and host lacks mesh shaders, build emulation pipeline instead of refusing.
-- Creates `EmulatedMeshPipeline` with compute PSO (mesh emulation) + graphics PSO (pass-through VS + title PS).
-- Shared root signature for compute and graphics stages (verified at host.rs:~1109, ~1158).
-
-### 2. Ring buffer allocation + VRAM ledger (`host.rs`, `pool.rs`)
-- `mesh_emu_buffers()` now allocates ring on device creation, registers total VRAM in `pool::mesh_emu_vram_add()`.
-- VRAM ledger (`vram_ledger`) includes "mesh_emu" category (pool.rs:~910).
-- Slot count auto-capped for ≤6GB VRAM cards (4 slots vs 8 default).
-- `VICTORY_MESH_BATCH` (1..16) and `VICTORY_MESH_SLOT_MB` (8..64) control ring size.
-
-### 3. Draw dispatch uses ring (`draw.rs:6325`)
-- `dispatch_mesh_emu()` now uses pre-allocated ring buffers via atomic slot index.
-- Falls back to on-demand allocation only if ring unavailable or dispatch exceeds slot size.
-- Eliminates per-dispatch `CreateCommittedResource` calls that caused VRAM exhaustion on GTX 1060.
-
-### 4. UAV barrier + graphics PSO rebind (`draw.rs:6457-6462`)
-- Global UAV barrier after compute dispatch (via `crate::barstat::rb`).
-- Graphics PSO rebound for draw pass (compute dispatch changes bound pipeline).
-
-### 5. Shader cache versioning (`shader_cache.rs:301`)
-- Cache key includes `emulate_mesh()` — mesh emu entries separated from native.
-
-### 6. Texture slot 390 fix (`host.rs:~7003`)
-- SRV ViewDimension validation + `null_for()` fallback (commit bb06cec).
-
-### 7. Software barycentrics emulation (`lower.rs`, `host.rs`, `shader_cache.rs`)
-- **Hardware detection**: `Host::barycentrics_supported()` queries `D3D12_FEATURE_DATA_D3D12_OPTIONS3::BarycentricsSupported` via `CheckFeatureSupport` (host.rs:~7775).
-- **Auto-enable**: When mesh emulation is active (`VICTORY_MESH_FALLBACK=1`), the host shader translator (`victory_shader::emit::host.rs`) checks barycentrics support and calls `set_emulate_barycentrics(true)` if hardware barycentrics are unavailable.
-- **Pass-through VS emits barycentrics**: `build_passthrough_vs()` adds `SV_Barycentrics` output (3 components, perspective-correct interpolation, interp=2) and computes per-vertex barycentrics from `corner = SV_VertexID % 3`:
-  - Corner 0 (triangle vertex 0): (1, 0, 0)
-  - Corner 1 (triangle vertex 1): (0, 1, 0)
-  - Corner 2 (triangle vertex 2): (0, 0, 1)
-- **Rasterizer interpolation**: These values are interpolated across the triangle, producing correct perspective-correct barycentrics in the pixel shader.
-- **Cache key**: Shader cache key (`shader_cache.rs:304`) includes `emulate_barycentrics()` flag to prevent cross-mode cache collisions.
-- **GTX 1060 impact**: Pascal lacks barycentrics support; with this change, mesh emulation on GTX 1060 now produces correct barycentrics for pixel shaders.
-
-## GTX 1060 specific optimisations
-
-- **Slot count**: Auto-reduced to 4 (from 8) when VRAM budget ≤6GB.
-- **Ring buffers**: Pre-allocated ring eliminates per-dispatch VRAM allocations.
-- **Compile limit**: `VICTORY_PIPELINE_COMPILE_LIMIT=2` prevents TDR during pipeline storm.
-- **Software barycentrics**: GTX 1060 (Pascal) lacks hardware barycentrics; pass-through VS now emulates them in software (see §7). Mesh emulation on Pascal now produces correct barycentrics for pixel shaders.
-
-## Remaining work
-
-- Amplification shader emulation (not in bymsec/kalinizer/abdellahgh01).
-- 2D texture backing for output UAV (better compression/tiling on Pascal).
-- Validation of software barycentrics output on hardware with barycentrics support (Turing/RTX 20-series) or native mesh shaders (Ampere/RTX 30-series).
+- Refusal site: `crates/victory-gpu/src/pipeline/host.rs` ~line 892-896, guarded by `VICTORY_MESH_FALLBACK` (already present, currently no-op warn + refuse).
+- Our helper shaders are capped at SM 6.1 (Pascal tweak). The emulation stages need SM 6.6. These must be independent: helper cap stays, emulation compiles at queried SM.
+- We already have `mesh_rest.rs` for unbinding mesh pipelines; emulation changes binding flow.
+- VRAM ledger (`vram_ledger`) must gain a "mesh_emu" category; slot ring clamped against 6 GB budget.
+- Shader cache (`shader_cache.rs`) must version mesh_emu entries.
 
 ## kalinizer / abdellahgh01 differences
 
-- kalinizer moves mesh emulation into a separate `mesh_emu` module and adds memory fixes; bymsec keeps it inline in host/draw. Memory fixes partially ported (ring allocation, VRAM ledger).
-- abdellahgh01 is a variant of the same approach; no structural difference noted.
+- kalinizer moves mesh emulation into a separate `mesh_emu` module and adds memory fixes; bymsec keeps it inline in host/draw. Memory fixes worth porting later (heap pressure handling).
+- abdellahgh01 is a variant of the same approach; no structural difference noted in Phase 1.
 
-## Validation status
+## Proposed file-by-file changes
 
-- `cargo check -p victory-gpu`: clean
-- `cargo test -p victory-gpu`: 1535 passed
-- `cargo build --release -p victory-gpu`: clean
-- TDR fix validated on GTX 1060 with `VICTORY_PIPELINE_COMPILE_LIMIT=2`
-- Mesh emu ring allocation logged at startup
-- VRAM ledger shows "mesh_emu" category when `VICTORY_VRAM_LEDGER=1`
-- Software barycentrics emulation compiles and cache-separated
+1. `crates/victory-gpu/src/pipeline/host.rs` — gate: when `VICTORY_MESH_FALLBACK=1` and host lacks mesh shaders, build emulation pipeline instead of refusing.
+2. `crates/victory-gpu/src/host.rs` — device feature query logging (SM, wave range, mesh tier, binding tier); mesh_emu ring allocation behind switch, registered in VRAM ledger.
+3. `crates/victory-shader/src/emit/` — mesh_emu lowering already present upstream; port translation hooks.
+4. `crates/victory-gpu/src/draw.rs` — dispatch_emulated_mesh + indirect batching + barriers.
+5. `crates/victory-gpu/src/indirect/` — batching integration.
+6. `crates/victory-gpu/src/shader_cache.rs` — version mesh_emu entries.
+
+## Checkpoint 1
+
+Awaiting approval before edits. Phase 2 (SM audit + logging) is next and requires no edits except logging.

@@ -6333,165 +6333,107 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This)
             .expect("mesh_emu implies a host pipeline");
 
-        // Check if we should use async compute queue for the compute dispatch
-        let use_async_compute = crate::host::async_compute()
-            && crate::host::host().is_some_and(|h| h.compute_queue().is_some())
-            && list.compute_list().is_some();
-
-        // Output UAV (+meta UAV for atomic group-slot allocation): use the
-        // pre-allocated ring buffers from `mesh_emu_buffers()` to avoid
-        // per-dispatch VRAM allocations. Fall back to on-demand allocation
-        // if the ring is unavailable or the dispatch exceeds the slot size.
-        let out_bytes = u64::from(emu.group_stride_bytes) * u64::from(total);
-        let (out_gpu, meta_gpu) = if let Some(ring) = crate::host::mesh_emu_buffers()
-            && out_bytes <= ring.out_size
-        {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static SLOT_IDX: AtomicUsize = AtomicUsize::new(0);
-            let idx = SLOT_IDX.fetch_add(1, Ordering::Relaxed) % ring.slots.len();
-            let (slot_buf, slot_gpu) = &ring.slots[idx];
-            list.keep(slot_buf);
-            list.keep(&ring.meta_buf);
-            (*slot_gpu, ring.meta_gpu)
-        } else {
-            let Some(host) = crate::host::host() else {
-                once!("no host device for mesh emulation buffers");
-                return false;
-            };
-            let out_buf = {
-                let mut out: Option<ID3D12Resource> = None;
-                // SAFETY: plain buffer creation for mesh emu output UAV.
-                unsafe {
-                    host.device.CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES {
-                            Type: D3D12_HEAP_TYPE_DEFAULT,
-                            ..Default::default()
-                        },
-                        D3D12_HEAP_FLAG_NONE,
-                        &D3D12_RESOURCE_DESC {
-                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                            Width: out_bytes.max(1),
-                            Height: 1,
-                            DepthOrArraySize: 1,
-                            MipLevels: 1,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                            ..Default::default()
-                        },
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        None,
-                        &mut out,
-                    )
-                    .unwrap()
-                };
-                out.unwrap()
-            };
-            let meta_buf = {
-                let mut out: Option<ID3D12Resource> = None;
-                // SAFETY: plain buffer creation for mesh emu meta UAV.
-                unsafe {
-                    host.device.CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES {
-                            Type: D3D12_HEAP_TYPE_DEFAULT,
-                            ..Default::default()
-                        },
-                        D3D12_HEAP_FLAG_NONE,
-                        &D3D12_RESOURCE_DESC {
-                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                            Width: 4,
-                            Height: 1,
-                            DepthOrArraySize: 1,
-                            MipLevels: 1,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                            ..Default::default()
-                        },
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        None,
-                        &mut out,
-                    )
-                    .unwrap()
-                };
-                out.unwrap()
-            };
-            let out_gpu = unsafe { out_buf.GetGPUVirtualAddress() };
-            let meta_gpu = unsafe { meta_buf.GetGPUVirtualAddress() };
-            list.keep(&out_buf);
-            list.keep(&meta_buf);
-            (out_gpu, meta_gpu)
-        };
-
-        if use_async_compute {
-            // Record compute dispatch on the async compute queue
-            let compute_list = list.compute_list().expect("compute list checked above");
-            let fence = list.compute_fence().expect("compute fence");
-            let fence_value = list.next_compute_fence_value();
-            list.set_has_compute_work(true);
-
-            // Bind compute pipeline on compute list
-            let root = emu.cs_root.as_raw() as usize;
-            unsafe {
-                compute_list.SetComputeRootSignature(&emu.cs_root);
-                compute_list.SetPipelineState(&emu.cs_pso);
-            }
-
-            // Control constants
-            let constants = [groups[0], groups[1], groups[2], total];
-            unsafe {
-                compute_list.SetComputeRoot32BitConstants(emu.cs_ctrl_param, 4, constants.as_ptr().cast(), 0);
-            }
-
-            // Bind UAVs
-            unsafe {
-                compute_list.SetComputeRootUnorderedAccessView(emu.cs_out_uav_param, out_gpu);
-                compute_list.SetComputeRootUnorderedAccessView(emu.cs_meta_uav_param, meta_gpu);
-            }
-
-            // Dispatch on compute list
-            unsafe { compute_list.Dispatch(groups[0], groups[1], groups[2]) };
-
-            // Close compute list and execute on compute queue at submit time
-            // The fence value is stored for synchronization
-            // Note: we don't close here; the list is closed at submit time
-
-            // On graphics list: skip compute dispatch, but we still need the UAV barrier and draw
-            // The UAV barrier here is a no-op for cross-queue sync; real sync happens at submit
-        } else {
-            // Original path: record everything on graphics list
-            // Bind the compute pipeline (root signature + PSO).
-            let root = emu.cs_root.as_raw() as usize;
-            if self.host_roots[1] != root {
-                // SAFETY: an open list and a live root signature.
-                unsafe { l.SetComputeRootSignature(&emu.cs_root) };
-                self.host_roots[1] = root;
-            }
-            let pso = emu.cs_pso.as_raw() as usize;
-            if self.host_pipeline != pso {
-                // SAFETY: an open list and a live pipeline state.
-                unsafe { l.SetPipelineState(&emu.cs_pso) };
-                self.host_pipeline = pso;
-            }
-
-            // Control constants: group counts and total group count, read by
-            // the mesh-emulation prologue.
-            let constants = [groups[0], groups[1], groups[2], total];
-            // SAFETY: an open list; `constants` covers the 4 root constants.
-            unsafe {
-                l.SetComputeRoot32BitConstants(emu.cs_ctrl_param, 4, constants.as_ptr().cast(), 0);
-            }
-
-            // SAFETY: an open list and live buffer resources.
-            unsafe {
-                l.SetComputeRootUnorderedAccessView(emu.cs_out_uav_param, out_gpu);
-                l.SetComputeRootUnorderedAccessView(emu.cs_meta_uav_param, meta_gpu);
-            }
-
-            // Dispatch the mesh emulation compute shader.
-            // SAFETY: an open list with the compute pipeline bound.
-            unsafe { l.Dispatch(groups[0], groups[1], groups[2]) };
+        // Bind the compute pipeline (root signature + PSO).
+        let root = emu.cs_root.as_raw() as usize;
+        if self.host_roots[1] != root {
+            // SAFETY: an open list and a live root signature.
+            unsafe { l.SetComputeRootSignature(&emu.cs_root) };
+            self.host_roots[1] = root;
         }
+        let pso = emu.cs_pso.as_raw() as usize;
+        if self.host_pipeline != pso {
+            // SAFETY: an open list and a live pipeline state.
+            unsafe { l.SetPipelineState(&emu.cs_pso) };
+            self.host_pipeline = pso;
+        }
+
+        // Control constants: group counts and total group count, read by
+        // the mesh-emulation prologue.
+        let constants = [groups[0], groups[1], groups[2], total];
+        // SAFETY: an open list; `constants` covers the 4 root constants.
+        unsafe {
+            l.SetComputeRoot32BitConstants(emu.cs_ctrl_param, 4, constants.as_ptr().cast(), 0);
+        }
+
+        // Output UAV (+meta UAV for atomic group-slot allocation): created
+        // per dispatch and kept alive until this list is reset.
+        let Some(host) = crate::host::host() else {
+            once!("no host device for mesh emulation buffers");
+            return false;
+        };
+        let out_bytes = u64::from(emu.group_stride_bytes) * u64::from(total);
+        let out_buf = {
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: plain buffer creation for mesh emu output UAV.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: out_bytes.max(1),
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut out,
+                )
+                .unwrap()
+            };
+            out.unwrap()
+        };
+        let meta_buf = {
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: plain buffer creation for mesh emu meta UAV.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 4,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut out,
+                )
+                .unwrap()
+            };
+            out.unwrap()
+        };
+        let out_gpu = unsafe { out_buf.GetGPUVirtualAddress() };
+        let meta_gpu = unsafe { meta_buf.GetGPUVirtualAddress() };
+        list.keep(&out_buf);
+        list.keep(&meta_buf);
+
+        // SAFETY: an open list and live buffer resources.
+        unsafe {
+            l.SetComputeRootUnorderedAccessView(emu.cs_out_uav_param, out_gpu);
+            l.SetComputeRootUnorderedAccessView(emu.cs_meta_uav_param, meta_gpu);
+        }
+
+        // Dispatch the mesh emulation compute shader.
+        // SAFETY: an open list with the compute pipeline bound.
+        unsafe { l.Dispatch(groups[0], groups[1], groups[2]) };
 
         // UAV barrier: the compute shader wrote the output UAV; the pass-through
         // VS reads it as an SRV below. A global UAV barrier makes the write

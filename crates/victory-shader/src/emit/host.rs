@@ -264,19 +264,6 @@ impl Host {
             // Software mesh emulation takes over when the host has no mesh
             // shader tier (`MeshShaderTier == 0`), such as older NVIDIA cards.
             super::set_emulate_mesh(!mesh);
-            // If mesh emulation is enabled, check for hardware barycentrics support.
-            // If not supported, the pass-through VS must emit software barycentrics.
-            if !mesh {
-                let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
-                let bary_ok = device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS3,
-                        (&raw mut o3).cast(),
-                        size_of_val(&o3) as u32,
-                    )
-                    .is_ok();
-                super::set_emulate_barycentrics(!bary_ok || !o3.BarycentricsSupported.as_bool());
-            }
             Ok(Host { device })
         }
     }
