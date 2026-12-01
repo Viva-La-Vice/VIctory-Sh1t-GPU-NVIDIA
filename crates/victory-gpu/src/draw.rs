@@ -6435,6 +6435,15 @@ impl State {
         // SAFETY: an open list with the compute pipeline bound.
         unsafe { l.Dispatch(groups[0], groups[1], groups[2]) };
 
+        // UAV barrier: the compute shader wrote the output UAV; the pass-through
+        // VS reads it as an SRV below. A global UAV barrier makes the write
+        // visible to the graphics stage without naming every buffer.
+        // SAFETY: an open list; the barrier names no resource.
+        unsafe { crate::barstat::rb(l, &[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }]) };
+
         // Re-bind the graphics pipeline (root signature + PSO) for the draw
         // pass: the compute dispatch changed the bound pipeline state.
         self.host_pipeline = 0;
