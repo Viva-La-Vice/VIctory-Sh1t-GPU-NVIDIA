@@ -625,6 +625,38 @@ impl Drop for LoadTurn {
     }
 }
 
+/// `VICTORY_PIPELINE_COMPILE_LIMIT=N`: at most N driver compilations at
+/// once (the actual `CreatePipelineState` calls). Unset, 0 or not a
+/// number: no limit. This prevents TDR on low-spec GPUs where many
+/// simultaneous compilations exceed the GPU timeout.
+fn compile_turn() -> Option<CompileTurn> {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_COMPILE_LIMIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    if most == 0 {
+        return None;
+    }
+    let mut compiling = COMPILING.lock().unwrap_or_else(|e| e.into_inner());
+    while *compiling >= most {
+        compiling = COMPILE_DONE.wait(compiling).unwrap_or_else(|e| e.into_inner());
+    }
+    *compiling += 1;
+    Some(CompileTurn)
+}
+
+static COMPILING: Mutex<usize> = Mutex::new(0);
+static COMPILE_DONE: Condvar = Condvar::new();
+
+struct CompileTurn;
+
+impl Drop for CompileTurn {
+    fn drop(&mut self) {
+        *COMPILING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        COMPILE_DONE.notify_one();
+    }
+}
+
 /// `VICTORY_LIBRARY_LOAD_HOLD=1`: a load waits while a save serialises,
 /// instead of going into the driver beside it (most slow loads we logged
 /// overlapped a save).
@@ -903,6 +935,10 @@ pub(crate) fn pipeline(
     } else {
         let loaded = {
             let _turn = load_turn();
+            // Also gate loads with the compile limit: LoadComputePipeline /
+            // LoadGraphicsPipeline are driver calls that take 800-2500 ms each
+            // and can trigger TDR on low-spec GPUs the same as compiles.
+            let _compile_turn = compile_turn();
             let _all = one_call();
             let _one = same_name(name);
             let named = began.elapsed();
@@ -956,6 +992,8 @@ pub(crate) fn pipeline(
         let Some(_permit) = crate::compilemem::begin(name) else {
             return Err(crate::memguard::refusal());
         };
+        // Limit concurrent driver compilations to prevent TDR on low-spec GPUs.
+        let _compile_turn = compile_turn();
         let _call = call("make", name);
         let made_at = std::time::Instant::now();
         let pso = create()?;
