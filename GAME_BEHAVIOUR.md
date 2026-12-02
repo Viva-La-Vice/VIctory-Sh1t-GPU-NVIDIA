@@ -80,4 +80,19 @@ create_graphics/create_compute route through it. One-time helper pipelines
 (ambient, gpudetile, mesh-emu twin) call CreatePipelineState directly and are not
 gated, but are not the per-frame title compiles. The frame line's "dropped ...
 without a host pipeline" is already per-frame (take_dropped()/frames,
-host.rs:16510), not cumulative.
+host.rs:16510), not cumulative.## 2026-12-02 - Mesh emulation: hardware mesh stage fix (3 tests now pass)
+Confirmed by the victory-shader lib suite (617 passed, was 614 with 3 failed);
+the game itself was not run.
+Root cause of the 3 failing emit tests (a_pixel_mask_draws_only_its_pixels_of_each_quad,
+edge_flagged_triangles_draw_as_unflagged_ones, primitive_export_indices_drop_the_edge_flags):
+lower() unconditionally did self.s.mesh.take() when building the pass-through VS,
+even when mesh emulation was off. Shader::finish reads self.s.mesh to pick the
+shader kind, so a hardware mesh program was emitted as cs (kind 5) with mesh
+opcodes (setMeshOutputCounts/emitIndices/storeVertexOutput), invalid in cs_6_6;
+the pipeline then failed with 0x80070057 ("The parameter is incorrect").
+Fix: only take self.s.mesh when mesh_emu is Some (emulating); otherwise the mesh
+stage stays and finish emits ms. Also redirected the emulation compute shader's
+vertex/primitive exports to rawBufferStore into the mesh-emu UAV (the pass-through
+VS reads them back) and skipped the primitive index export (the prologue already
+wrote the packed indices). This is the likely cause of the game's "dropped without
+a host pipeline" and 0x80070057 pipeline failures on Pascal (no hardware mesh).

@@ -2713,9 +2713,15 @@ impl<'a> Lower<'a> {
             MEET_LDS_WRITES.store(self.lds_writes, std::sync::atomic::Ordering::Relaxed);
         }
         super::mesh_link::apply(&mut self.s);
-        let mesh_emulation = match (self.mesh_emu.take(), self.s.mesh.take()) {
-            (Some(emu), Some(mesh)) => Some(Self::build_passthrough_vs(emu, mesh)),
-            _ => None,
+        // Only take the mesh stage when it is being emulated: `finish` reads
+        // `self.s.mesh` to pick the shader kind, and a hardware mesh program
+        // must stay `ms` (taking it here emitted a `cs` with mesh opcodes).
+        let mesh_emulation = match self.mesh_emu.take() {
+            Some(emu) => match self.s.mesh.take() {
+                Some(mesh) => Some(Self::build_passthrough_vs(emu, mesh)),
+                None => None,
+            },
+            None => None,
         };
         Ok(Lowered {
             wave_size,
@@ -14255,6 +14261,11 @@ impl<'a> Lower<'a> {
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
         }
         if mesh && e.target == Target::Primitive {
+            // The emulation compute shader has no primitive emitter; the
+            // prologue already wrote the packed corner indices to the UAV.
+            if self.mesh_emu.is_some() {
+                return Ok(());
+            }
             return self.emit_indices(e, guard);
         }
         let param_row = |usage: Usage, row: u8| match usage {
@@ -14474,10 +14485,13 @@ impl<'a> Lower<'a> {
                 x = self.as_int(f);
             }
             let is_ps = !mesh && matches!(self.x.native.stage, HwStage::Ps);
-            let el = &mut elements(self, primitive)[id];
-            el.usage |= 1 << col;
-            let colour = is_ps && el.kind == 16;
-            let (suffix, x) = match el.comp {
+            let (el_row, el_col, el_comp, el_kind) = {
+                let el = &mut elements(self, primitive)[id];
+                el.usage |= 1 << col;
+                (el.row, el.col, el.comp, el.kind)
+            };
+            let colour = is_ps && el_kind == 16;
+            let (suffix, x) = match el_comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
                     (".f32", if colour { { let f = self.scrub_nan(f); self.clamp_hdr(f) } } else { f })
@@ -14495,6 +14509,45 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            // Software mesh emulation lowers the mesh program to a compute
+            // shader, which has no output stage: the vertex or primitive
+            // output goes to the mesh-emulation UAV the pass-through VS reads
+            // back, at the same address the VS loads it from.
+            if let Some((out_uav, group_base, verts_off, prims_off, v_dwords, p_dwords)) = self
+                .mesh_emu
+                .as_ref()
+                .map(|e| (e.out_uav, e.group_base, e.verts_offset, e.prims_offset, e.vertex_dwords, e.prim_dwords))
+            {
+                let Some(row) = el_row else { continue };
+                let thread = self.mesh_thread();
+                let (base, stride) = if primitive {
+                    (prims_off, p_dwords * 4)
+                } else {
+                    (verts_off, v_dwords * 4)
+                };
+                let c = self.cur;
+                let base_i = self.s.m.i32(base);
+                let stride_i = self.s.m.i32(stride);
+                let two_i = self.s.m.i32(2);
+                let slot_i = self.s.m.i32(u32::from(row) * 4 + u32::from(el_col) + u32::from(col));
+                let vbase = self.s.m.bin(c, Bin::Add, group_base, base_i);
+                let toff = self.s.m.bin(c, Bin::Mul, thread, stride_i);
+                let vbase = self.s.m.bin(c, Bin::Add, vbase, toff);
+                let sbyte = self.s.m.bin(c, Bin::Shl, slot_i, two_i);
+                let addr = self.s.m.bin(c, Bin::Add, vbase, sbyte);
+                let iu = self.s.m.undef(self.s.t.i32);
+                let mask1 = self.s.m.i8(1);
+                let four = self.s.m.i32(4);
+                self.s.op(
+                    c,
+                    &format!("rawBufferStore{suffix}"),
+                    Attr::NoUnwind,
+                    self.s.t.void,
+                    140,
+                    &[out_uav, addr, iu, x, iu, iu, iu, mask1, four],
+                );
+                continue;
+            }
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
