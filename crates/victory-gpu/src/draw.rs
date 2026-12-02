@@ -6355,75 +6355,106 @@ impl State {
             l.SetComputeRoot32BitConstants(emu.cs_ctrl_param, 4, constants.as_ptr().cast(), 0);
         }
 
-        // Output UAV (+meta UAV for atomic group-slot allocation): created
-        // per dispatch and kept alive until this list is reset.
-        let Some(host) = crate::host::host() else {
-            once!("no host device for mesh emulation buffers");
-            return false;
-        };
+        // Output UAV (+meta UAV for atomic group-slot allocation): taken from
+        // the pre-allocated ring so a dispatch does not commit new VRAM. The
+        // ring is reused round-robin; a dispatch larger than a slot, or a host
+        // without a ring, falls back to a committed buffer kept for this list.
+        // The compute is recorded inline on the graphics list (synchronous),
+        // so a slot is only reused after the queue has run the earlier use.
         let out_bytes = u64::from(emu.group_stride_bytes) * u64::from(total);
-        let out_buf = {
-            let mut out: Option<ID3D12Resource> = None;
-            // SAFETY: plain buffer creation for mesh emu output UAV.
-            unsafe {
-                host.device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_DEFAULT,
-                        ..Default::default()
-                    },
-                    D3D12_HEAP_FLAG_NONE,
-                    &D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: out_bytes.max(1),
-                        Height: 1,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                        ..Default::default()
-                    },
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    None,
-                    &mut out,
-                )
-                .unwrap()
+        let mut ringed = false;
+        let (out_gpu, meta_gpu) = if let Some(ring) = crate::host::mesh_emu_buffers()
+            && out_bytes <= ring.out_size
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static SLOT_IDX: AtomicUsize = AtomicUsize::new(0);
+            let idx = SLOT_IDX.fetch_add(1, Ordering::Relaxed) % ring.slots.len();
+            let (slot_buf, slot_gpu) = &ring.slots[idx];
+            list.keep(slot_buf);
+            list.keep(&ring.meta_buf);
+            ringed = true;
+            (*slot_gpu, ring.meta_gpu)
+        } else {
+            let Some(host) = crate::host::host() else {
+                once!("no host device for mesh emulation buffers");
+                return false;
             };
-            out.unwrap()
-        };
-        let meta_buf = {
-            let mut out: Option<ID3D12Resource> = None;
-            // SAFETY: plain buffer creation for mesh emu meta UAV.
-            unsafe {
-                host.device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_DEFAULT,
-                        ..Default::default()
-                    },
-                    D3D12_HEAP_FLAG_NONE,
-                    &D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: 4,
-                        Height: 1,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                        ..Default::default()
-                    },
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    None,
-                    &mut out,
-                )
-                .unwrap()
+            let out_buf = {
+                let mut out: Option<ID3D12Resource> = None;
+                // SAFETY: plain buffer creation for mesh emu output UAV.
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: out_bytes.max(1),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        None,
+                        &mut out,
+                    )
+                    .unwrap()
+                };
+                out.unwrap()
             };
-            out.unwrap()
+            let meta_buf = {
+                let mut out: Option<ID3D12Resource> = None;
+                // SAFETY: plain buffer creation for mesh emu meta UAV.
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 4,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        None,
+                        &mut out,
+                    )
+                    .unwrap()
+                };
+                out.unwrap()
+            };
+            let out_gpu = unsafe { out_buf.GetGPUVirtualAddress() };
+            let meta_gpu = unsafe { meta_buf.GetGPUVirtualAddress() };
+            list.keep(&out_buf);
+            list.keep(&meta_buf);
+            (out_gpu, meta_gpu)
         };
-        let out_gpu = unsafe { out_buf.GetGPUVirtualAddress() };
-        let meta_gpu = unsafe { meta_buf.GetGPUVirtualAddress() };
-        list.keep(&out_buf);
-        list.keep(&meta_buf);
+
+        // A ring slot may still be read by an earlier dispatch's draw; a UAV
+        // barrier before the compute orders this write after that read.
+        if ringed {
+            // SAFETY: an open list; the barrier names no resource.
+            unsafe {
+                crate::barstat::rb(l, &[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }])
+            };
+        }
 
         // SAFETY: an open list and live buffer resources.
         unsafe {

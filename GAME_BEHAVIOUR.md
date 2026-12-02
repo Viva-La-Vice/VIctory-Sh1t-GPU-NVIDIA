@@ -37,3 +37,47 @@ Confirmed by log analysis (release run, fence 960/frame 417): `draw.rs:5060-5067
 
 ## 2026-12-01 - Pipeline library compilation TDR on GTX 1060 (Step E)
 Confirmed by GTX 1060 run: pipeline library loads on worker threads took 300–2500 ms each, triggering `0x887A0006` (device removed) at fence 1428 during pipeline library compilation. The TDR timeout (`VICTORY_TDR` delay=60) was exceeded because multiple worker threads were compiling pipelines simultaneously. Added `VICTORY_PIPELINE_COMPILE_LIMIT=N` environment variable in `pipeline/library.rs` to gate concurrent driver compilations (`CreatePipelineState` calls) via a semaphore (`compile_turn`). **Extended**: library loads (`LoadComputePipeline`/`LoadGraphicsPipeline`) now also acquire the same semaphore, since they take 800-2500 ms each and can trigger TDR the same as compiles. This limits how many driver calls (loads + compiles) can run at once, preventing GPU timeout. Default: no limit (0 = unlimited). Recommended starting value for GTX 1060: 2–4.
+## 2026-12-02 - Mesh emulation: ring buffer, software barycentrics, synchronous compute restored
+Confirmed by code inspection and cargo check; not yet run on the GTX 1060.
+The tree was at a80961c, which reverted a6e5cb7 (async compute). That revert
+also dropped the pre-allocated mesh-emulation ring and the software-barycentrics
+emitter path. Restored, with the compute kept synchronous (recorded inline on the
+graphics list) rather than on a separate compute queue:
+- Ring buffer: mesh_emu_buffers() is now allocated once (OnceLock) and reused
+  round-robin; slot count is 4 on <=6 GB cards, 8 otherwise; the ring is added to
+  the VRAM ledger (pool::mesh_emu_vram_*, "mesh_emu N MB" in the vram ledger
+  line). dispatch_mesh_emu takes a slot instead of committing a UAV per dispatch;
+  a dispatch larger than a slot still falls back to a committed buffer. A UAV
+  barrier before the compute orders a reused slot after the earlier draw's read.
+- Software barycentrics: set_emulate_barycentrics/emulate_barycentrics in
+  victory-shader; the pass-through VS writes (1,0,0)/(0,1,0)/(0,0,1) by
+  SV_VertexID % 3 into an SV_Barycentrics output; the shader cache key includes
+  the flag. The host sets it when mesh emulation is on and OPTIONS3 reports no
+  hardware barycentrics.
+- Barycentrics audit: a startup log line "host barycentrics support (audit)" is
+  emitted at device creation, so a run reports BarycentricsSupported without
+  waiting for the first mesh pipeline.
+- Sync compute: mesh-emulation compute stays inline on the graphics list. A
+  separate compute queue would run ahead of the graphics list and read stale
+  inputs written earlier in the same title command list, so it is not used for
+  mesh emulation (VICTORY_ASYNC_COMPUTE still only creates the queue).
+Verified: cargo check -p victory-gpu and -p victory-shader clean; shader_cache
+(39) and pool (39) lib tests pass. Three victory-shader emit tests fail
+(a_pixel_mask_draws_only_its_pixels_of_each_quad,
+edge_flagged_triangles_draw_as_unflagged_ones,
+primitive_export_indices_drop_the_edge_flags); confirmed identical failures on a
+clean a80961c worktree, so pre-existing, not from this change.
+Suspected (code analysis): the mesh-emulation compute shader lowers the title's
+vertex exports to storeVertexOutput (opcode 171), which is invalid in cs_6_6;
+this is why those three tests fail on a host without hardware mesh (Pascal). The
+compute lowering should write the output UAV directly. Not fixed here.
+
+## 2026-12-02 - Pipeline compile limit and dropped-draw reporting
+Confirmed by source inspection: VICTORY_PIPELINE_COMPILE_LIMIT gates the title's
+pipeline path through library::pipeline (compile_turn wraps both the library load
+and the CreatePipelineState fallback, library.rs:941/996); the title's
+create_graphics/create_compute route through it. One-time helper pipelines
+(ambient, gpudetile, mesh-emu twin) call CreatePipelineState directly and are not
+gated, but are not the per-frame title compiles. The frame line's "dropped ...
+without a host pipeline" is already per-frame (take_dropped()/frames,
+host.rs:16510), not cumulative.

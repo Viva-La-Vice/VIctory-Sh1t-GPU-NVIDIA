@@ -734,6 +734,21 @@ pub fn emulate_mesh() -> bool {
     EMULATE_MESH.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
 
+/// Whether the pass-through vertex shader should emit software barycentrics
+/// (for hosts without hardware barycentrics support). Set by the host when
+/// mesh emulation is enabled but hardware barycentrics are not available.
+static EMULATE_BARYCENTRICS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether the pass-through vertex shader should emit software barycentrics.
+pub fn set_emulate_barycentrics(on: bool) {
+    EMULATE_BARYCENTRICS.store(u32::from(on), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the pass-through vertex shader should emit software barycentrics.
+pub fn emulate_barycentrics() -> bool {
+    EMULATE_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2796,6 +2811,7 @@ impl<'a> Lower<'a> {
             .filter_map(|e| e.row.map(|r| (r, e)))
             .collect();
         sorted_outputs.sort_by_key(|(r, e)| (*r, e.col));
+        let software_bary = emulate_barycentrics();
         let mut sorted_prims: Vec<_> = emu
             .prims
             .into_iter()
@@ -2834,6 +2850,29 @@ impl<'a> Lower<'a> {
             s.outputs.push(el);
         }
 
+        // Software barycentrics emulation: add an SV_Barycentrics output. The
+        // pass-through VS writes (1,0,0), (0,1,0) or (0,0,1) for corner
+        // `SV_VertexID % 3`, and the rasterizer interpolates them to give the
+        // pixel shader perspective-correct barycentrics.
+        let bary_id = if software_bary {
+            let id = s.outputs.len();
+            s.outputs.push(SigElement {
+                name: "SV_Barycentrics".into(),
+                index: 0,
+                kind: 28,
+                comp: 9,
+                interp: 2,
+                row: None,
+                col: 0,
+                cols: 3,
+                usage: 7,
+                half: false,
+            });
+            Some(id)
+        } else {
+            None
+        };
+
         let srv = s.mesh_emu_srv_handle();
         let b = s.entry;
         let iu = s.m.undef(s.t.i32);
@@ -2862,6 +2901,24 @@ impl<'a> Lower<'a> {
         let corner = s.m.bin(b, Bin::URem, vid, k3);
         let stride = s.m.i32(emu.group_stride_bytes);
         let group_base = s.m.bin(b, Bin::Mul, gid, stride);
+
+        // Software barycentrics: (1,0,0), (0,1,0) or (0,0,1) by corner.
+        let (bary_u, bary_v, bary_w) = if software_bary {
+            let two_i = s.m.i32(2);
+            let c0 = s.m.cmp(b, pred::EQ, corner, z);
+            let c1 = s.m.cmp(b, pred::EQ, corner, one);
+            let c2 = s.m.cmp(b, pred::EQ, corner, two_i);
+            let one_f = s.m.f32(1.0f32.to_bits());
+            let zero_f = s.m.f32(0.0f32.to_bits());
+            let sel_c1_zero = s.m.select(b, c1, zero_f, zero_f);
+            let sel_c0_zero = s.m.select(b, c0, zero_f, zero_f);
+            let u = s.m.select(b, c0, one_f, sel_c1_zero);
+            let v = s.m.select(b, c1, one_f, sel_c0_zero);
+            let w = s.m.select(b, c2, one_f, sel_c0_zero);
+            (Some(u), Some(v), Some(w))
+        } else {
+            (None, None, None)
+        };
 
         let k2 = s.m.i32(2);
         let prim_byte = s.m.bin(b, Bin::Shl, prim_idx, k2);
@@ -2937,6 +2994,24 @@ impl<'a> Lower<'a> {
                 );
             }
         }
+
+        // Store software barycentrics if enabled.
+        if let Some(bary_id) = bary_id {
+            let args_u = [s.m.i32(bary_id as u32), z, s.m.i8(0), bary_u.unwrap()];
+            let args_v = [s.m.i32(bary_id as u32), z, s.m.i8(1), bary_v.unwrap()];
+            let args_w = [s.m.i32(bary_id as u32), z, s.m.i8(2), bary_w.unwrap()];
+            for args in [args_u, args_v, args_w] {
+                s.op(
+                    b,
+                    "storeOutput.f32",
+                    Attr::NoUnwind,
+                    s.t.void,
+                    5,
+                    &args,
+                );
+            }
+        }
+
         s.m.terminate(b, Term::Ret);
         super::MeshEmulation {
             vs_dxil: s.finish(),

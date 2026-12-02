@@ -70,72 +70,83 @@ fn mesh_slot_bytes(slots: usize) -> u64 {
     }
 }
 
-pub(crate) fn mesh_emu_buffers() -> Option<MeshEmuBuffers> {
-    if !crate::asked_for!("VICTORY_MESH_FALLBACK") {
-        return None;
-    }
-    let host = crate::host::host()?;
-    if !host.mesh_fallback_candidate() {
-        return None;
-    }
-    let slot_count = mesh_batch_limit();
-    let out_size: u64 = mesh_slot_bytes(slot_count);
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
-    let make = |bytes: u64, label: &str| -> windows::core::Result<ID3D12Resource> {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+pub(crate) fn mesh_emu_buffers() -> Option<&'static MeshEmuBuffers> {
+    // Allocated once and kept: the ring is reused round-robin by every mesh
+    // emulation dispatch, so it must not be made again per dispatch.
+    static RING: OnceLock<Option<MeshEmuBuffers>> = OnceLock::new();
+    RING.get_or_init(|| {
+        if !crate::asked_for!("VICTORY_MESH_FALLBACK") {
+            return None;
+        }
+        let host = crate::host::host()?;
+        if !host.mesh_fallback_candidate() {
+            return None;
+        }
+        // Adjust slot count based on VRAM budget: 6 GB cards use fewer slots.
+        let vram_budget_mb = host.video_memory().map(|v| v[0] >> 20).unwrap_or(8192);
+        let slot_count = mesh_batch_limit().min(if vram_budget_mb <= 6144 { 4 } else { 8 });
+        let out_size: u64 = mesh_slot_bytes(slot_count);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         };
-        let mut res: Option<ID3D12Resource> = None;
-        unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                None,
-                &mut res,
-            )?;
-        }
-        let res = res.ok_or_else(windows::core::Error::empty)?;
-        Ok(res)
-    };
-    let mut slots = Vec::with_capacity(slot_count);
-    for _ in 0..slot_count {
-        match make(out_size, "mesh_emu_out") {
-            Ok(buf) => {
-                let gpu = unsafe { buf.GetGPUVirtualAddress() };
-                slots.push((buf, gpu));
+        let make = |bytes: u64, label: &str| -> windows::core::Result<ID3D12Resource> {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut res,
+                )?;
             }
-            Err(_) => {
-                if slots.is_empty() {
-                    return None;
+            let res = res.ok_or_else(windows::core::Error::empty)?;
+            Ok(res)
+        };
+        let mut slots = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            match make(out_size, "mesh_emu_out") {
+                Ok(buf) => {
+                    let gpu = unsafe { buf.GetGPUVirtualAddress() };
+                    slots.push((buf, gpu));
                 }
-                break;
+                Err(_) => {
+                    if slots.is_empty() {
+                        return None;
+                    }
+                    break;
+                }
             }
         }
-    }
-    let meta_buf = make(256, "mesh_emu_meta").ok()?;
-    let meta_gpu = unsafe { meta_buf.GetGPUVirtualAddress() };
-    let (out_buf, out_gpu) = (slots[0].0.clone(), slots[0].1);
-    Some(MeshEmuBuffers {
-        slots,
-        out_buf,
-        out_gpu,
-        out_size,
-        meta_buf,
-        meta_gpu,
+        let meta_buf = make(256, "mesh_emu_meta").ok()?;
+        let meta_gpu = unsafe { meta_buf.GetGPUVirtualAddress() };
+        let (out_buf, out_gpu) = (slots[0].0.clone(), slots[0].1);
+        let total_mb = (out_size * slots.len() as u64 + 256) >> 20;
+        crate::pool::mesh_emu_vram_add(total_mb);
+        tracing::info!(slots = slots.len(), slot_mb = out_size >> 20, total_mb, "mesh emulation ring allocated");
+        Some(MeshEmuBuffers {
+            slots,
+            out_buf,
+            out_gpu,
+            out_size,
+            meta_buf,
+            meta_gpu,
+        })
     })
+    .as_ref()
 }
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
@@ -2063,6 +2074,25 @@ fn create() -> anyhow::Result<Host> {
         }
 
         tracing::info!("host D3D12 device ready");
+        // Log the host's barycentrics support once at startup, so a run says
+        // whether the pass-through vertex shader has to derive them (Pascal
+        // has none) without waiting for the first mesh pipeline to query it.
+        {
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            // SAFETY: a correctly sized output for the feature query.
+            let ok = unsafe {
+                device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS3,
+                    (&raw mut o3).cast(),
+                    size_of_val(&o3) as u32,
+                )
+                .is_ok()
+            };
+            tracing::info!(
+                barycentrics = ok && o3.BarycentricsSupported.as_bool(),
+                "host barycentrics support (audit)"
+            );
+        }
         crate::upload::reserve_early();
         // The image's start thread (off unless VICTORY_IMAGE or VICTORY_IMAGE_PROBE is set).
         image::start();
